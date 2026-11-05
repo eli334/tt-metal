@@ -38,8 +38,8 @@ def fixed_flop_shapes(scale):
     return shapes
 
 
-def shape_metadata(shape, scale):
-    """Logical BF16 A+B+C storage excludes allocator overhead and temporaries."""
+def shape_metadata(shape, scale, tile_bytes=2048):
+    """Unbanked tiled A+B+C payload; default BF16, including BFP exponents when requested."""
     m, k, n = shape
     if any(d <= 0 or d % 128 for d in shape) or m * k * n != scale**3:
         raise ValueError(f"Shape {shape} is not 128-aligned fixed-FLOP work at scale {scale}")
@@ -55,17 +55,17 @@ def shape_metadata(shape, scale):
         output_elements=output_elements,
         tensor_elements=input_elements + output_elements,
         useful_flops=2 * m * k * n,
-        logical_bytes=2 * (input_elements + output_elements),
+        logical_bytes=(input_elements + output_elements) // 1024 * tile_bytes,
     )
 
 
 # --- Offline inventory output ---
 
 
-def write_manifest(path, rows):
+def write_manifest(path, rows, extra_columns=()):
     """Save the selected shapes before measurement, without replacing a file."""
     with Path(path).open("x", newline="") as file:
-        writer = csv.DictWriter(file, fieldnames=("m", "k", "n", *METADATA_COLUMNS))
+        writer = csv.DictWriter(file, fieldnames=("m", "k", "n", *extra_columns, *METADATA_COLUMNS))
         writer.writeheader()
         writer.writerows(rows)
 

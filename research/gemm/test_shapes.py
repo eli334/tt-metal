@@ -30,6 +30,13 @@ def test_near_capacity_footprints():
     assert 0.9 * 32 * 2**30 < max(row["logical_bytes"] for row in rows) < 32 * 2**30
 
 
+@pytest.mark.parametrize("tile_bytes", [2048, 1088, 576])
+def test_tiled_payload_includes_compressed_exponents(tile_bytes):
+    row = shape_metadata((512, 512, 512), 512, tile_bytes)
+    assert row["logical_bytes"] == 3 * (512 // 32) ** 2 * tile_bytes
+    assert row["useful_flops"] == 2 * 512**3
+
+
 def test_manifest_preserves_budget_and_large_integer_counts(tmp_path):
     rows = [shape_metadata(shape, 55296) for shape in fixed_flop_shapes(55296)]
     path = tmp_path / "shapes.csv"

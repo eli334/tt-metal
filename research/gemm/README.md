@@ -21,16 +21,31 @@ Every run uses ordinary GEMM execution. TTNN command trace capture/replay is
 omitted. `GEMM_TRACY` controls profiling, not command replay.
 
 Edit `WORK_SCALES` and `CORE_GRIDS` near the top of `test_gemm.py` to change the
-sweep. One invocation runs every selected fixed-FLOP cohort from `shapes.py`. Dtype,
-fidelity, memory placement, and iteration counts are defined in the
-benchmark too. Shapes stay fixed when the grid changes. `None` allows the
+sweep. One invocation runs every selected fixed-FLOP cohort from `shapes.py`
+for every pair in `PRECISION_CONFIGS`. Memory placement and iteration counts
+are defined in the benchmark too. Shapes stay fixed when the grid changes. `None` allows the
 available compute grid; small shapes may use fewer cores. Profiling does not
 restrict the sweep to a single case. The default nine scales and
-`CORE_GRIDS=[None]` select 117 shape/grid cases at the full allowed grid:
-585 batch rows and 6,825 measured matmuls. The runner produces two combined
-images: `BFLOAT16_HiFi2_by_shape.png` contains all shape panels, and
-`BFLOAT16_HiFi2_by_grid.png` contains all core-grid scaling panels. Each image
-arranges the nine work scales in a 3x3 grid with a shared TFLOPS axis.
+`CORE_GRIDS=[None]` select 117 shapes and three precision pairs: 351 cases,
+1,755 batch rows and 20,475 measured matmuls. The runner produces two combined
+images: `precision_by_shape.png` contains all shape panels, and
+`precision_by_grid.png` contains all core-grid scaling panels. Each image
+arranges the nine work scales in a 3x3 grid with a shared device-TFLOPS axis,
+overlaying the three precision pairs within each panel. Host timing remains in
+the CSV and console summary.
+
+The selected pairs match input and output dtype:
+
+| Input/output dtype | Math fidelity | Relative RMSE limit |
+|---|---|---:|
+| BF16 (`ttnn.bfloat16`) | HiFi4 | 0.02 |
+| BFP8 (`ttnn.bfloat8_b`) | HiFi2 | 0.03 |
+| BFP4 (`ttnn.bfloat4_b`) | LoFi | 0.30 |
+
+This sweeps the three corresponding pairs rather than a full cross-product.
+The curves compare complete precision settings: dtype and math fidelity change
+together. Earlier BF16 runs used HiFi2; add that pair to `PRECISION_CONFIGS` for
+a direct comparison with those measurements.
 
 Each case has five measured batches. Matmuls per batch are 20 for S=512 through
 8192, two for S=16384, and one for S=32768, 49152 and 55296. This is a deterministic
@@ -94,9 +109,10 @@ can still produce performance differences.
 
 Logical tensors and useful work stay fixed. CSV rows record effective blocking,
 extra output tiles in partial edge blocks, and `blocking_policy=manual`.
-Principal BF16-input/BF16-output/FP32-partial buffers are bounded to 1 MiB; an
-8x8 block with K chunk eight uses 896 KiB. This estimate excludes runtime and
-profiler reservations. Actual L1 allocation remains authoritative.
+Principal input/output/FP32-partial buffers are bounded to 1 MiB; an
+8x8 block with K chunk eight uses 896 KiB for BF16, 596 KiB for BFP8 and 436 KiB
+for BFP4. This estimate excludes runtime and profiler reservations. Actual L1
+allocation remains authoritative.
 
 The implementation is `MatmulMultiCoreReuseMultiCastProgramConfig`, also used by
 GEMM_FLOPS's tuned DRAM mode. The earlier out-of-box benchmark is preserved in
@@ -104,16 +120,18 @@ commit `431fde920d8`. Keep its measurements separate from this manual policy's
 results. Earlier local recipes, including 1x1 output blocks and `reuse`, also
 remain identifiable in their original CSVs.
 
-Numerical settings remain BF16/HiFi2, FP32 destination accumulation enabled,
+Each precision pair keeps FP32 destination accumulation enabled,
 approximate math disabled, and packer L1 accumulation enabled. `GEMM_FLOPS` uses
 FP32 destination accumulation disabled and approximate math enabled, including
 in its `oob` mode. Matching the implementation family alone does not make the
 settings identical or guarantee matching throughput. See [the reference benchmark](../../tests/ttnn/unit_tests/benchmarks/test_benchmark.py).
 
 Before allocating a case, the benchmark checks currently free, contiguous DRAM
-per bank. The estimate includes rounding each of the three BF16 allocations to
-whole tile pages per bank and 64 MiB of additional total headroom. Insufficient
-space fails clearly and preserves completed rows; shapes are not silently reduced
+per bank. The estimate includes rounding each of the three allocations to
+whole tile pages per bank and 64 MiB of additional total headroom. A 32x32 tile
+uses 2,048 bytes for BF16, 1,088 for BFP8 or 576 for BFP4; compressed sizes include
+64 shared-exponent bytes. Insufficient space fails clearly and preserves
+completed rows; shapes are not silently reduced
 or omitted. The allocator remains authoritative for actual allocations.
 
 Inputs use normal FP32 random samples rounded into BF16, generated in chunks of
@@ -123,25 +141,39 @@ generation path. Inputs are uploaded one at a time, releasing each full host
 input after retaining the reference data needed for validation. The fixed seed
 and chunk size make runs reproducible, but values differ from earlier
 `torch_bfloat16` runs. CSV rows record the generation method and chunk size.
+All pairs start from the same seeded BF16 host values; BFP8/BFP4 are quantized
+by TTNN during conversion/upload.
 
 Preparation messages show the start and host elapsed time for generating A/B,
 TTNN conversion/upload calls, CPU references and output allocation. These stages
 precede the `Validation:` print and all timed GEMMs. The full default sweep
-generates about 476 GiB of BF16 input data across its cases, so preparation and
-transfer costs can remain substantial even when GEMMs are fast.
+generates about 476 GiB of BF16 host input data per precision pair, so preparation
+and transfer costs can remain substantial even when GEMMs are fast. The three
+pairs are processed sequentially, retaining only one case's device tensors.
 
-Cases through S=2048 use a full FP32 CPU reference and
-full output readback. Larger cases validate five 32x32 output tiles: the four
-corners and center. Their references use the uploaded BF16 input values and
-reduce over the complete K dimension. Tile slicing/readback and all validation
-remain outside the measured intervals, before warmup and after measurement.
+Cases through S=2048 use a full FP32 CPU reference and full output readback.
+Larger cases validate five 32x32 output tiles: the four
+corners and center. For BFP8/BFP4, read back the corresponding A rows and B
+columns from the device after quantization, then calculate FP32 references over
+the complete K dimension. BF16 can use its exact host values directly.
+Tile slicing/readback and all validation remain outside the measured intervals,
+before warmup and after measurement.
 Sampled validation checks 5,120 output elements; it is not full-output verification.
+The limits above allow for the selected output precision and math fidelity.
+BFP4 output rounding alone can exceed 20% RMSE against an FP32 reference:
+the first on-card BFP4 cases measured roughly 20–21%. Its 30% limit accommodates
+that coarse output precision while still rejecting large errors. This is a
+benchmark correctness budget, not a guarantee of application-level accuracy.
+`max_relative_rmse` and `precheck_relative_rmse` record the limit and observed
+error before warmup; output is checked again after timing. These checks compare
+against the stored input values and do not measure input-quantization loss
+relative to the original BF16 data. A failed check stops the sweep.
 
 The nine-scale sweep completed with both earlier 1x1 and out-of-box policies.
-CPU checks verify manual blocking across all shapes and five grid sizes,
-including the prime-partition cases, and preserve batching and validation. This
-manual policy still needs on-card validation across all scales and shapes. The
-largest logical tensor alone is 22.78 GiB, so host staging and transfer buffers
+CPU checks verify manual blocking for every selected dtype across all shapes and
+five grid sizes, including prime-partition cases, and preserve batching and
+validation. The three-pair manual sweep still needs on-card validation across
+all scales and shapes. The largest BF16 tensor alone is 22.78 GiB, so host staging and transfer buffers
 still require substantial RAM.
 
 ## Saved results
@@ -150,10 +182,10 @@ Each invocation creates one directory with a readable New York timestamp:
 
 ```text
 results/<run-id>/
-  shapes.csv                       # selected shapes, FLOP budget, BF16 footprint
+  shapes.csv                       # shapes, precision pairs, FLOP budgets, tiled payloads
   samples.csv
-  BFLOAT16_HiFi2_by_shape.png        # all scales' shape comparisons
-  BFLOAT16_HiFi2_by_grid.png         # all scales' core-grid scaling comparisons
+  precision_by_shape.png           # all scales, with a curve per precision pair
+  precision_by_grid.png            # all scales' core-grid scaling comparisons
   profiler/                         # when profiling is enabled
     .logs/
       tracy_profile_log_host.tracy
@@ -182,7 +214,7 @@ The final CSV records both metrics explicitly:
 | `core_count`, `device_samples`, `device_id` | Validated profiler metadata |
 | `profiling_enabled` | Whether device profiling was collected |
 | `shape_family`, `work_scale`, `useful_flops` | Fixed-FLOP cohort identity and work |
-| `input_elements`, `output_elements`, `tensor_elements`, `logical_bytes` | Logical BF16 footprint |
+| `input_elements`, `output_elements`, `tensor_elements`, `logical_bytes` | Logical element counts and unbanked tiled payload for the selected dtype, including BFP exponents |
 | `padded_m`, `padded_k`, `padded_n` | Actual padded tensor dimensions |
 | `measurement_iterations`, `warmup_iterations` | Effective repetition counts for that cohort |
 | `validation_mode`, `validation_elements` | Full-output or sampled-tile checks and number of checked elements |
@@ -193,12 +225,14 @@ The final CSV records both metrics explicitly:
 | `out_block_h_tiles`, `out_block_w_tiles`, `out_subblock_h_tiles`, `out_subblock_w_tiles`, `in0_block_w_tiles` | Effective output/register blocks and K chunk |
 | `estimated_l1_buffer_bytes` | Principal buffer estimate excluding runtime/profiler reservations |
 | `fp32_dest_acc_en`, `math_approx_mode`, `packer_l1_acc` | Numerical/accumulation settings |
+| `max_relative_rmse`, `precheck_relative_rmse` | Correctness limit and observed error before warmup |
 
 Tracy's operation report also records the effective program configuration.
 Earlier out-of-box CSVs omit the local block sizes and L1 estimate.
 
-With profiling disabled, host metrics are still recorded on every batch and the
-device columns are empty. Profiling enabled requires device results for every
+With profiling disabled, host metrics are still recorded on every batch, the
+device columns are empty, and no device plots are generated. Profiling enabled
+requires device results for every
 host batch; missing device measurements never fall back to host timing.
 
 The host timer includes Python/TTNN submission and the wait for device completion.
@@ -221,8 +255,8 @@ time, including when reloading an already enriched CSV. Invalid measurements sto
 analysis while preserving the host CSV and raw profiler artifacts.
 
 After the run, the console shows median host/device timings and TFLOPS per case.
-Both combined images overlay host-observed and device-kernel throughput in each
-panel, or shows only host throughput when profiling is disabled:
+Both combined images show only device-kernel throughput, with a separate curve
+for each dtype/fidelity pair in every panel:
 
 - Shape panels compare all 13 shapes at a fixed allowed grid.
 - Grid panels compare the cohort's cube across recorded allowed grids.
@@ -232,8 +266,9 @@ they use the cohort's cube and largest recorded grid. Legacy files or subsets
 without the cube use a largest-workload shape (the first on ties).
 Each family/work scale occupies separate panels with its budget in the title,
 so different FLOP budgets are not averaged together. Two combined images are
-saved per dtype/fidelity configuration, separating shape and core-grid scaling
-comparisons. Earlier per-scale and mixed-comparison image files are retained but
+saved for the entire sweep, separating shape and core-grid scaling comparisons.
+Single-pair runs retain filenames such as `BFLOAT16_HiFi4_by_shape.png`.
+Earlier per-scale and mixed-comparison image files are retained but
 are no longer generated.
 
 Regenerate plots from the newest run without a device, or choose an explicit CSV:

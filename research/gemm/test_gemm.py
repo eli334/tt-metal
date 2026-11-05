@@ -27,15 +27,22 @@ WORK_SCALES = DEFAULT_WORK_SCALES  # Sweep every fixed-FLOP cohort in one invoca
 CORE_GRIDS = [None]  # Allow the full available grid; small shapes may use fewer cores.
 SEED = 0
 
-# Keep numerical precision and memory placement fixed across the sweep.
-DTYPE = ttnn.bfloat16
-MATH_FIDELITY = ttnn.MathFidelity.HiFi2
+# Corresponding input/output dtype and math-fidelity pairs; no cross-product.
+PRECISION_CONFIGS = (
+    (ttnn.bfloat16, ttnn.MathFidelity.HiFi4),
+    (ttnn.bfloat8_b, ttnn.MathFidelity.HiFi2),
+    (ttnn.bfloat4_b, ttnn.MathFidelity.LoFi),
+)
+# Standard 32x32 payload sizes include 64 exponent bytes in BFP8/BFP4 tiles.
+TILE_BYTES = {ttnn.bfloat16: 2048, ttnn.bfloat8_b: 1088, ttnn.bfloat4_b: 576}
+# BFP4 output rounding alone can exceed 20% RMSE against an FP32 reference.
+MAX_RELATIVE_RMSE = {ttnn.bfloat16: 0.02, ttnn.bfloat8_b: 0.03, ttnn.bfloat4_b: 0.30}
+# Keep accumulation, approximate math and memory placement fixed across pairs.
 FP32_DEST_ACC_EN = True
 PACKER_L1_ACC = True
 MATH_APPROX_MODE = False
 INPUT_MEMORY_CONFIG = ttnn.DRAM_MEMORY_CONFIG
 OUTPUT_MEMORY_CONFIG = ttnn.DRAM_MEMORY_CONFIG
-MAX_RELATIVE_RMSE = 0.02
 
 # Use one fixed reuse policy across shapes, rather than TTNN's divisor search.
 OUTPUT_BLOCK_TILES = (8, 8)
@@ -86,13 +93,15 @@ LAYOUT_COLUMNS = (
     "fp32_dest_acc_en",
     "math_approx_mode",
     "packer_l1_acc",
+    "max_relative_rmse",
+    "precheck_relative_rmse",
 )
 
 
 # --- Program configuration ---
 
 
-def make_program_config(shape, grid):
+def make_program_config(shape, grid, dtype=ttnn.bfloat16):
     """Keep reusable blocks even when the natural per-core partition is prime."""
     grid_x, grid_y = grid
     mt, kt, nt = (dimension // TILE_SIZE for dimension in shape)
@@ -114,9 +123,10 @@ def make_program_config(shape, grid):
         for h, w in subblocks
         if block_h % h == 0 and block_w % w == 0 and h * w <= (4 if FP32_DEST_ACC_EN else 8)
     )
-    # Double-buffered BF16 inputs, BF16 output and separate accumulation tiles.
-    l1_bytes = 2 * k_block * (block_h + block_w) * 2048
-    l1_bytes += block_h * block_w * (2048 + (4096 if FP32_DEST_ACC_EN else 2048))
+    # Double-buffered inputs, matching output dtype and separate accumulation tiles.
+    tile_bytes = TILE_BYTES[dtype]
+    l1_bytes = 2 * k_block * (block_h + block_w) * tile_bytes
+    l1_bytes += block_h * block_w * (tile_bytes + (4096 if FP32_DEST_ACC_EN else tile_bytes))
     if l1_bytes > L1_BUFFER_BUDGET_BYTES:
         raise ValueError(f"Principal L1 buffers need {l1_bytes} B, above the {L1_BUFFER_BUDGET_BYTES} B budget")
     config = ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
@@ -174,13 +184,15 @@ def make_host_input(shape, generator):
     return tensor
 
 
-def check_dram_capacity(device, shape):
-    """Reserve enough contiguous space per bank for three tiled BF16 tensors."""
+def check_dram_capacity(device, shape, dtype=ttnn.bfloat16):
+    """Reserve enough contiguous space per bank for three tensors of this dtype."""
     m, k, n = shape
     view = ttnn.get_memory_view(device, ttnn.BufferType.DRAM)
     banks = view.num_banks
-    # DRAM interleaving rounds each allocation to whole 2048-byte BF16 tiles/bank.
-    allocation_per_bank = sum(((elements // 1024 + banks - 1) // banks) * 2048 for elements in (m * k, k * n, m * n))
+    # DRAM interleaving rounds each allocation to whole tile pages per bank.
+    allocation_per_bank = sum(
+        ((elements // 1024 + banks - 1) // banks) * TILE_BYTES[dtype] for elements in (m * k, k * n, m * n)
+    )
     required = allocation_per_bank + (DRAM_HEADROOM_BYTES + banks - 1) // banks
     available = min(view.total_bytes_free_per_bank, view.largest_contiguous_bytes_free_per_bank)
     if required > available:
@@ -193,7 +205,7 @@ def check_dram_capacity(device, shape):
 
 
 def prepare_inputs(device, shape, dtype):
-    """Stage one BF16 input at a time; retain only the CPU data needed to check C."""
+    """Upload one input at a time; use actual stored values for CPU references."""
     m, k, n = shape
     full_check = 2 * m * k * n <= FULL_CHECK_MAX_FLOPS
     # Large cases check tile-aligned corners and center across the full K dimension.
@@ -223,10 +235,16 @@ def prepare_inputs(device, shape, dtype):
                 host_a, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=INPUT_MEMORY_CONFIG
             )
         tensors.append(a)
-        rows = {
-            row: host_a.float() if full_check else host_a[row : row + TILE_SIZE].float()
-            for row in dict.fromkeys(row for row, _ in positions)
-        }
+        with preparation_stage("A reference rows"):
+            rows = {
+                row: read_reference_region(
+                    a,
+                    (row, 0),
+                    (m if full_check else row + TILE_SIZE, k),
+                    host=host_a if dtype == ttnn.bfloat16 else None,
+                )
+                for row in dict.fromkeys(row for row, _ in positions)
+            }
         del host_a
 
         # Stage B separately so both full host inputs need not coexist.
@@ -237,16 +255,22 @@ def prepare_inputs(device, shape, dtype):
                 host_b, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=INPUT_MEMORY_CONFIG
             )
         tensors.append(b)
-        columns = {
-            col: host_b.float() if full_check else host_b[:, col : col + TILE_SIZE].float()
-            for col in dict.fromkeys(col for _, col in positions)
-        }
+        with preparation_stage("B reference columns"):
+            columns = {
+                col: read_reference_region(
+                    b,
+                    (0, col),
+                    (k, n if full_check else col + TILE_SIZE),
+                    host=host_b if dtype == ttnn.bfloat16 else None,
+                )
+                for col in dict.fromkeys(col for _, col in positions)
+            }
         del host_b
-        # References use the exact BF16 host values uploaded, with FP32 CPU math.
+        # References use actual quantized inputs, with FP32 CPU accumulation.
         with preparation_stage("CPU correctness references"):
             checks = [(row, col, rows[row] @ columns[col]) for row, col in positions]
         # Reuse one output allocation through compilation, warmup and timing.
-        with preparation_stage(f"allocate C ({m * n * 2 / 2**30:.3f} GiB BF16)"):
+        with preparation_stage(f"allocate C ({m * n // 1024 * TILE_BYTES[dtype] / 2**30:.3f} GiB {dtype})"):
             output = ttnn.empty(
                 (m, n), dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=OUTPUT_MEMORY_CONFIG
             )
@@ -259,7 +283,21 @@ def prepare_inputs(device, shape, dtype):
         raise
 
 
-def check_output(output, checks):
+def read_reference_region(tensor, start, end, host=None):
+    """Read a full small input or a tile-aligned strip of a compressed large input."""
+    # BF16 host values are exact; compressed formats require actual storage readback.
+    if host is not None:
+        return host[start[0] : end[0], start[1] : end[1]].float()
+    full = start == (0, 0) and end == tuple(tensor.shape)
+    sample = tensor if full else ttnn.slice(tensor, start, end, (1, 1), memory_config=INPUT_MEMORY_CONFIG)
+    try:
+        return ttnn.to_torch(sample).float()
+    finally:
+        if not full:
+            ttnn.deallocate(sample)
+
+
+def check_output(output, checks, max_relative_rmse=0.02):
     """Compare the whole output or selected tiles against the CPU references."""
     maximum_rmse = 0.0
     for row, col, reference in checks:
@@ -279,9 +317,13 @@ def check_output(output, checks):
                 ttnn.deallocate(sample)
         assert actual.shape == reference.shape
         relative_rmse = ((actual - reference).square().mean() / reference.square().mean()).sqrt().item()
-        assert relative_rmse < MAX_RELATIVE_RMSE, f"Relative RMSE {relative_rmse:.6f} exceeds {MAX_RELATIVE_RMSE}"
+        assert relative_rmse < max_relative_rmse, f"Relative RMSE {relative_rmse:.6f} exceeds {max_relative_rmse}"
         maximum_rmse = max(maximum_rmse, relative_rmse)
-    print(f"Maximum relative RMSE across {len(checks)} checked output block(s): {maximum_rmse:.6f}")
+    print(
+        f"Maximum relative RMSE across {len(checks)} checked output block(s): "
+        f"{maximum_rmse:.6f} (limit {max_relative_rmse:.6f})"
+    )
+    return maximum_rmse
 
 
 # --- One shape/grid case ---
@@ -295,18 +337,20 @@ def run_case(device, shape, core_grid, dtype, math_fidelity, csv_file, work_scal
 
     m, k, n = shape
     # Resolve the work budget, repetition counts and allowed grid before allocating.
-    metadata = shape_metadata(shape, work_scale)
+    metadata = shape_metadata(shape, work_scale, TILE_BYTES[dtype])
     iterations = max(1, min(NUM_MEASUREMENT_ITERATIONS, MAX_FLOPS_PER_BATCH // metadata["useful_flops"]))
     warmups = min(NUM_WARMUP_ITERATIONS, iterations)
-    dram_allocation, dram_free = check_dram_capacity(device, shape)
+    dram_allocation, dram_free = check_dram_capacity(device, shape, dtype)
     writer = csv.writer(csv_file)
     available_grid = device.compute_with_storage_grid_size()
     grid_x, grid_y = (available_grid.x, available_grid.y) if core_grid is None else core_grid
-    program_config, blocking = make_program_config(shape, (grid_x, grid_y))
+    program_config, blocking = make_program_config(shape, (grid_x, grid_y), dtype)
+    max_relative_rmse = MAX_RELATIVE_RMSE[dtype]
 
     print(
         f"family={metadata['shape_family']}, work_scale={work_scale}, "
-        f"FLOPs={metadata['useful_flops']}, logical_BF16_GiB={metadata['logical_bytes'] / 2**30:.6f}, "
+        f"FLOPs={metadata['useful_flops']}, tiled_payload_GiB={metadata['logical_bytes'] / 2**30:.6f}, "
+        f"dtype={dtype}, math_fidelity={math_fidelity}, "
         f"M={m}, K={k}, N={n}, grid={grid_x}x{grid_y}, "
         f"available_grid={available_grid.x}x{available_grid.y}, "
         f"blocking_policy=manual, "
@@ -364,7 +408,7 @@ def run_case(device, shape, core_grid, dtype, math_fidelity, csv_file, work_scal
     try:
         # Compile and check correctness before timing.
         matmul()
-        check_output(output, checks)
+        precheck_rmse = check_output(output, checks, max_relative_rmse)
         # Finish warmup before collecting any measured batches.
         for _ in range(warmups):
             matmul()
@@ -394,6 +438,7 @@ def run_case(device, shape, core_grid, dtype, math_fidelity, csv_file, work_scal
                 [m, k, n, grid_x, grid_y, dtype, math_fidelity, batch + 1, seconds_per_matmul * 1e6, tflops]
                 + [metadata[column] for column in METADATA_COLUMNS]
                 + layout
+                + [max_relative_rmse, precheck_rmse]
             )
             csv_file.flush()
             print(
@@ -402,7 +447,7 @@ def run_case(device, shape, core_grid, dtype, math_fidelity, csv_file, work_scal
             )
 
         # Recheck results and drain device profiling after all timed work.
-        check_output(output, checks)
+        check_output(output, checks, max_relative_rmse)
         if profile_with_tracy:
             # Use Tracy's supported mid-run dump outside timing so larger sweeps fit.
             ttnn.ReadDeviceProfiler(device)
@@ -431,12 +476,26 @@ def test_matmul_sweep(device):
     run_dir = Path(os.getenv("GEMM_RUN_DIR") or RESULTS_DIR / run_id)
     run_dir.mkdir(parents=True, exist_ok=True)
     results_path = run_dir / "samples.csv"
-    assert DTYPE == ttnn.bfloat16, "The fixed-FLOP footprint and input staging currently require BF16"
     # Save the complete shape inventory before dispatching the first case.
-    cases = [(scale, shape) for scale in dict.fromkeys(WORK_SCALES) for shape in fixed_flop_shapes(scale)]
-    write_manifest(run_dir / "shapes.csv", [shape_metadata(shape, scale) for scale, shape in cases])
+    cases = [
+        (scale, shape, dtype, fidelity)
+        for scale in dict.fromkeys(WORK_SCALES)
+        for shape in fixed_flop_shapes(scale)
+        for dtype, fidelity in dict.fromkeys(PRECISION_CONFIGS)
+    ]
+    write_manifest(
+        run_dir / "shapes.csv",
+        [
+            dict(**shape_metadata(shape, scale, TILE_BYTES[dtype]), dtype=str(dtype), math_fidelity=str(fidelity))
+            for scale, shape, dtype, fidelity in cases
+        ],
+        extra_columns=("dtype", "math_fidelity"),
+    )
     print(f"Results: {results_path}")
-    print(f"Sweep: {len(dict.fromkeys(WORK_SCALES))} scales, {len(cases) * len(CORE_GRIDS)} shape/grid cases")
+    print(
+        f"Sweep: {len(dict.fromkeys(WORK_SCALES))} scales, "
+        f"{len(dict.fromkeys(PRECISION_CONFIGS))} precision pairs, {len(cases) * len(CORE_GRIDS)} cases"
+    )
 
     # Exclusive creation protects earlier measurements; each case appends batch rows.
     with results_path.open("x", newline="") as file:
@@ -447,8 +506,11 @@ def test_matmul_sweep(device):
             + list(LAYOUT_COLUMNS)
         )
         case_number = 0
-        for scale, shape in cases:
+        for scale, shape, dtype, fidelity in cases:
             for core_grid in CORE_GRIDS:
                 case_number += 1
-                print(f"Case {case_number}/{len(cases) * len(CORE_GRIDS)}: S={scale}, M/K/N={shape}")
-                run_case(device, shape, core_grid, DTYPE, MATH_FIDELITY, file, scale)
+                print(
+                    f"Case {case_number}/{len(cases) * len(CORE_GRIDS)}: "
+                    f"S={scale}, M/K/N={shape}, {dtype}/{fidelity}"
+                )
+                run_case(device, shape, core_grid, dtype, fidelity, file, scale)

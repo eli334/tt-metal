@@ -23,6 +23,11 @@ BASELINE_SHAPE = None  # None chooses the cube in each work cohort, or largest r
 BASELINE_GRID = None  # None chooses the largest recorded grid, assumed to be the full grid.
 CASE_COLUMNS = ["m", "k", "n", "grid_x", "grid_y", "dtype", "math_fidelity", "batch"]
 DEVICE_COLUMNS = ["device_kernel_time_us", "device_tflops", "core_count", "device_samples", "device_id"]
+PRECISION_STYLES = {
+    "BFLOAT16": ("#3975b4", "o", "BF16"),
+    "BFLOAT8_B": ("#d47d29", "s", "BFP8"),
+    "BFLOAT4_B": ("#45945b", "^", "BFP4"),
+}
 BATCH_MARKER = re.compile(
     r"gemm-(?P<m>\d+)x(?P<k>\d+)x(?P<n>\d+)-grid-(?P<grid_x>\d+)x(?P<grid_y>\d+)"
     r"(?:-trace-False)?-batch-(?P<batch>\d+)-(?P<phase>start|end)"
@@ -167,19 +172,33 @@ def load_results(path, require_device=False):
 
 
 def draw_curve(ax, data, x_column, order):
-    """Overlay median host and device throughput in the requested x-axis order."""
-    for column, label, color in (
-        ("host_tflops", "Host-observed", "#3975b4"),
-        ("device_tflops", "Device kernel", "#d47d29"),
-    ):
-        if data[column].notna().any():
-            values = data.groupby(x_column)[column].median().reindex(order)
-            ax.plot(range(len(order)), values, color=color, marker="o", markersize=4, linewidth=1.8, label=label)
+    """Compare device throughput by precision pair; host metrics stay in the CSV."""
+    for (dtype, fidelity), subset in data.groupby(["dtype", "math_fidelity"], sort=False):
+        if subset["device_tflops"].notna().any():
+            name = dtype.split(".")[-1]
+            color, marker, label = PRECISION_STYLES.get(name, ("#777777", "o", name))
+            values = subset.groupby(x_column)["device_tflops"].median().reindex(order)
+            ax.plot(
+                range(len(order)),
+                values,
+                color=color,
+                marker=marker,
+                markersize=4,
+                linewidth=1.8,
+                label=f"{label} / {fidelity.split('.')[-1]}",
+            )
     labels = [value.replace(" × ", " ×\n") for value in order] if x_column == "shape" else order
     ax.set_xticks(range(len(order)), labels, fontsize=8)
-    ax.set_ylabel("Throughput (TFLOPS)")
+    ax.set_ylabel("Throughput (TFLOPS)", fontweight="bold")
     ax.grid(axis="y", alpha=0.2)
     ax.spines[["top", "right"]].set_visible(False)
+
+
+def format_flops(flops):
+    for scale, unit in ((1e12, "TFLOP"), (1e9, "GFLOP"), (1e6, "MFLOP")):
+        if flops >= scale:
+            return f"{flops / scale:.3g} {unit}"
+    return f"{flops:.3g} FLOP"
 
 
 def draw_by_grid(ax, data, title, shape):
@@ -187,8 +206,8 @@ def draw_by_grid(ax, data, title, shape):
     subset = data[data["shape"] == shape_label]
     grids = subset.sort_values(["grid_x", "grid_y"])["grid"].drop_duplicates().tolist()
     draw_curve(ax, subset, "grid", grids)
-    ax.set_xlabel("Allowed core grid (columns × rows)")
-    ax.set_title(f"{title}\nGrid comparison · M × K × N = {shape_label}", fontsize=11)
+    ax.set_xlabel("Allowed core grid (columns × rows)", fontweight="bold")
+    ax.set_title(f"{title}\nM × K × N = {shape_label}", fontsize=11, fontweight="bold")
 
 
 def draw_by_shape(ax, data, title, grid):
@@ -196,15 +215,18 @@ def draw_by_shape(ax, data, title, grid):
     subset = data[data["grid"] == grid_label]
     shapes = subset["shape"].drop_duplicates().tolist()
     draw_curve(ax, subset, "shape", shapes)
-    ax.set_xlabel("Matrix shape (M × K × N)")
-    ax.set_title(f"{title}\nShape comparison · Allowed grid: {grid_label}", fontsize=11)
+    ax.set_xlabel("Matrix shape (M × K × N)", fontweight="bold")
+    ax.set_title(title, fontsize=12, fontweight="bold")
 
 
 def plot_all_scales(data, path, config, comparison):
     """One image per comparison, with a separate panel for each work scale."""
     if comparison not in ("shape", "grid"):
         raise ValueError(f"Unknown comparison: {comparison}")
+    if not data["device_tflops"].notna().any():
+        raise ValueError("No device throughput available to plot")
     cohorts = list(data.groupby(["shape_family", "work_scale"], sort=True)) if "work_scale" in data else [(None, data)]
+    families = data["shape_family"].nunique() if "shape_family" in data else 0
     columns = min(3, len(cohorts))
     rows = ceil(len(cohorts) / columns)
     fig, axes = plt.subplots(rows, columns, figsize=(8 * columns, 4.5 * rows), sharey=True, squeeze=False)
@@ -216,7 +238,9 @@ def plot_all_scales(data, path, config, comparison):
         shape = BASELINE_SHAPE
         if key is not None:
             family, scale = key
-            title = f"{family} · S={scale} · {2 * int(scale)**3 / 1e12:.5g} TFLOP/GEMM"
+            title = f"S = {int(scale)} · {format_flops(2 * int(scale) ** 3)} per GEMM"
+            if families > 1:
+                title = f"{family} · {title}"
             if shape is None and ((subset.m == scale) & (subset.k == scale) & (subset.n == scale)).any():
                 shape = (scale, scale, scale)
         if shape is None:
@@ -229,12 +253,23 @@ def plot_all_scales(data, path, config, comparison):
         else:
             draw_by_grid(ax, subset, title, shape)
     # Keep the throughput scale and legend consistent across all panels.
-    maximum = data[["host_tflops", "device_tflops"]].max().max()
+    maximum = data["device_tflops"].max()
     axes[0, 0].set_ylim(0, maximum * 1.1)
-    handles, labels = axes[0, 0].get_legend_handles_labels()
-    comparison_title = "Shape comparisons" if comparison == "shape" else "Core-grid scaling"
-    fig.suptitle(f"{config} · {comparison_title} across work scales", fontsize=16, y=0.998)
-    fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, 0.983), ncol=2, frameon=False)
+    for ax in axes[:, 1:].flat:
+        ax.set_ylabel("")
+    legend = {}
+    for ax in axes.flat:
+        handles, labels = ax.get_legend_handles_labels()
+        for handle, label in zip(handles, labels):
+            legend.setdefault(label, handle)
+    if comparison == "shape":
+        heading = "GEMM throughput by matrix shape"
+    else:
+        heading = "GEMM throughput by core grid"
+    fig.suptitle(f"{heading}\n{config}" if config else heading, fontsize=16, fontweight="bold", y=0.998)
+    fig.legend(
+        list(legend.values()), list(legend), loc="upper center", bbox_to_anchor=(0.5, 0.983), ncol=3, frameon=False
+    )
     fig.tight_layout(rect=(0, 0, 1, 0.96), h_pad=3, w_pad=2)
     fig.savefig(path, dpi=180, bbox_inches="tight")
     plt.close(fig)
@@ -276,20 +311,23 @@ def main():
         .median()
         .to_string(float_format=lambda value: f"{value:.3f}", na_rep="disabled")
     )
-    # Produce separate shape and core-grid images for each dtype/fidelity pair.
-    for (dtype, fidelity), subset in data.groupby(["dtype", "math_fidelity"], sort=False):
+    if not data["profiling_enabled"].any():
+        print("Device profiling disabled; host measurements are preserved, with no device plots generated.")
+        return
+    # Compare all precision pairs in the same panels, keeping shape/grid images separate.
+    pairs = data[["dtype", "math_fidelity"]].drop_duplicates()
+    if len(pairs) == 1:
+        dtype, fidelity = pairs.iloc[0]
         name = f"{dtype.split('.')[-1]}_{fidelity.split('.')[-1]}"
         config = f"{dtype.split('.')[-1]} / {fidelity.split('.')[-1]}"
-        if "blocking_policy" in subset and subset.blocking_policy.nunique() == 1:
-            config += f" · blocking: {subset.blocking_policy.iloc[0]}"
-        elif (
-            "out_block_h_tiles" in subset
-            and subset[["out_block_h_tiles", "out_block_w_tiles"]].drop_duplicates().shape[0] == 1
-        ):
-            h, w = subset.iloc[0][["out_block_h_tiles", "out_block_w_tiles"]]
-            config += f" · output blocks: {int(h)} × {int(w)} tiles"
-        plot_all_scales(subset, output_dir / f"{name}_by_shape.png", config, "shape")
-        plot_all_scales(subset, output_dir / f"{name}_by_grid.png", config, "grid")
+    else:
+        # The legend already names each dtype / fidelity pair.
+        name, config = "precision", ""
+    if "out_block_h_tiles" in data and data[["out_block_h_tiles", "out_block_w_tiles"]].drop_duplicates().shape[0] == 1:
+        h, w = data.iloc[0][["out_block_h_tiles", "out_block_w_tiles"]]
+        config += f"{' · ' if config else ''}output blocks: {int(h)} × {int(w)} tiles"
+    plot_all_scales(data, output_dir / f"{name}_by_shape.png", config, "shape")
+    plot_all_scales(data, output_dir / f"{name}_by_grid.png", config, "grid")
 
 
 if __name__ == "__main__":
