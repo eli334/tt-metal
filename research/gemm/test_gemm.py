@@ -44,7 +44,9 @@ MATH_APPROX_MODE = False
 INPUT_MEMORY_CONFIG = ttnn.DRAM_MEMORY_CONFIG
 OUTPUT_MEMORY_CONFIG = ttnn.DRAM_MEMORY_CONFIG
 
-# Use one fixed reuse policy across shapes, rather than TTNN's divisor search.
+# "oob" lets TTNN choose the implementation and blocks, as users get by default.
+# "manual" applies the fixed reuse policy below instead of TTNN's divisor search.
+BLOCKING_POLICY = "oob"
 OUTPUT_BLOCK_TILES = (8, 8)
 MAX_K_BLOCK_TILES = 8
 L1_BUFFER_BUDGET_BYTES = 2**20  # Principal buffers; excludes runtime/profiler reservations.
@@ -344,7 +346,27 @@ def run_case(device, shape, core_grid, dtype, math_fidelity, csv_file, work_scal
     writer = csv.writer(csv_file)
     available_grid = device.compute_with_storage_grid_size()
     grid_x, grid_y = (available_grid.x, available_grid.y) if core_grid is None else core_grid
-    program_config, blocking = make_program_config(shape, (grid_x, grid_y), dtype)
+    if BLOCKING_POLICY == "manual":
+        program_config, blocking = make_program_config(shape, (grid_x, grid_y), dtype)
+        matmul_options = {"program_config": program_config}
+        blocking_policy = "manual"
+        blocking_summary = (
+            f"output_tiles_per_core={blocking['per_core_m_tiles']}x{blocking['per_core_n_tiles']}, "
+            f"output_block={blocking['out_block_h_tiles']}x{blocking['out_block_w_tiles']}, "
+            f"output_subblock={blocking['out_subblock_h_tiles']}x{blocking['out_subblock_w_tiles']}, "
+            f"K_block_tiles={blocking['in0_block_w_tiles']}, "
+            f"estimated_L1_buffers_KiB={blocking['estimated_l1_buffer_bytes'] / 1024:.1f}, "
+        )
+    elif BLOCKING_POLICY == "oob":
+        # TTNN selects blocks; its choices appear in the Tracy ops report, not here.
+        blocking = dict.fromkeys(BLOCKING_COLUMNS, "")
+        # Omit core_grid for the standard out-of-box path; explicit grids use TTNN's
+        # constrained auto-selection path, even when they span the full device.
+        matmul_options = {} if core_grid is None else {"core_grid": ttnn.CoreGrid(x=grid_x, y=grid_y)}
+        blocking_policy = "oob" if core_grid is None else "auto_grid"
+        blocking_summary = ""
+    else:
+        raise ValueError(f"Unknown BLOCKING_POLICY {BLOCKING_POLICY!r}")
     max_relative_rmse = MAX_RELATIVE_RMSE[dtype]
 
     print(
@@ -353,12 +375,8 @@ def run_case(device, shape, core_grid, dtype, math_fidelity, csv_file, work_scal
         f"dtype={dtype}, math_fidelity={math_fidelity}, "
         f"M={m}, K={k}, N={n}, grid={grid_x}x{grid_y}, "
         f"available_grid={available_grid.x}x{available_grid.y}, "
-        f"blocking_policy=manual, "
-        f"output_tiles_per_core={blocking['per_core_m_tiles']}x{blocking['per_core_n_tiles']}, "
-        f"output_block={blocking['out_block_h_tiles']}x{blocking['out_block_w_tiles']}, "
-        f"output_subblock={blocking['out_subblock_h_tiles']}x{blocking['out_subblock_w_tiles']}, "
-        f"K_block_tiles={blocking['in0_block_w_tiles']}, "
-        f"estimated_L1_buffers_KiB={blocking['estimated_l1_buffer_bytes'] / 1024:.1f}, "
+        f"blocking_policy={blocking_policy}, "
+        f"{blocking_summary}"
         f"matmuls_per_batch={iterations}, warmups={warmups}, "
         f"DRAM_free_GiB={dram_free / 2**30:.3f}"
     )
@@ -386,7 +404,7 @@ def run_case(device, shape, core_grid, dtype, math_fidelity, csv_file, work_scal
         dram_free,
         INPUT_GENERATION,
         HOST_RANDOM_CHUNK_ELEMENTS,
-        "manual",
+        blocking_policy,
         *[blocking[column] for column in BLOCKING_COLUMNS],
         FP32_DEST_ACC_EN,
         MATH_APPROX_MODE,
@@ -394,15 +412,15 @@ def run_case(device, shape, core_grid, dtype, math_fidelity, csv_file, work_scal
     ]
 
     def matmul():
-        # Hold the multicast family and reuse policy fixed throughout the sweep.
+        # The selected policy, program config or TTNN default, is fixed for the sweep.
         return ttnn.matmul(
             a,
             b,
-            program_config=program_config,
             compute_kernel_config=compute_config,
             memory_config=OUTPUT_MEMORY_CONFIG,
             dtype=dtype,
             optional_output_tensor=output,
+            **matmul_options,
         )
 
     try:

@@ -93,7 +93,16 @@ These estimates exclude runtime reservations, allocation padding, temporary
 buffers, and host reference storage. The four cards' memory is not pooled by
 this single-device benchmark.
 
-The default uses **one manual reuse policy** for every shape and allowed grid:
+`BLOCKING_POLICY` in `test_gemm.py` selects how blocks are chosen. The default,
+`oob`, calls `ttnn.matmul` with no program config, matching what users get by
+default; TTNN chooses the implementation, partition and blocks per shape. This
+is the policy for studying shape effects. With `CORE_GRIDS=[None]`, no
+`core_grid` is passed either and rows record `blocking_policy=oob`; explicit
+grids use TTNN's constrained auto-selection and record `auto_grid`. The chosen
+configuration is not known in Python, so the blocking columns stay empty; read
+it from the operation attributes in the Tracy ops report.
+
+`manual` instead applies **one fixed reuse policy** for every shape and allowed grid:
 2D multicast, output blocks up to 8x8 tiles, K chunks up to eight tiles, and
 compatible register subblocks up to four tiles with FP32 accumulation. Small
 partitions clamp the target block dimensions. The policy is deterministic; it
@@ -220,7 +229,7 @@ The final CSV records both metrics explicitly:
 | `validation_mode`, `validation_elements` | Full-output or sampled-tile checks and number of checked elements |
 | `dram_tensor_allocation_bytes`, `dram_free_bytes_before` | Estimated tile-page allocation and available DRAM before the case |
 | `input_generation`, `input_generation_chunk_elements` | `torch_float32_chunked_to_bfloat16` and the maximum FP32 scratch element count; older runs used `torch_bfloat16` |
-| `blocking_policy` | `manual` for the fixed reuse policy; older runs include `oob`, `auto_grid` and `reuse` |
+| `blocking_policy` | `oob` (TTNN default, full grid), `auto_grid` (TTNN default, explicit grid) or `manual` (fixed reuse policy); older runs include `reuse` |
 | `per_core_m_tiles`, `per_core_n_tiles`, `grid_padding_tiles` | Rounded per-core ownership and extra output tiles in partial edge blocks |
 | `out_block_h_tiles`, `out_block_w_tiles`, `out_subblock_h_tiles`, `out_subblock_w_tiles`, `in0_block_w_tiles` | Effective output/register blocks and K chunk |
 | `estimated_l1_buffer_bytes` | Principal buffer estimate excluding runtime/profiler reservations |

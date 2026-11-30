@@ -163,9 +163,11 @@ def test_bfp4_rounding_budget_preserves_corruption_checks(monkeypatch, corruptio
 @pytest.mark.parametrize("scale, expected_iterations", [(512, 20), (16384, 2), (55296, 1)])
 @pytest.mark.parametrize("core_grid", [None, (4, 4)])
 @pytest.mark.parametrize("dtype, fidelity", bench.PRECISION_CONFIGS)
-def test_manual_matmul_preserves_grid_batch_counts_and_csv(
-    monkeypatch, scale, expected_iterations, core_grid, dtype, fidelity
+@pytest.mark.parametrize("policy", ["oob", "manual"])
+def test_matmul_preserves_grid_batch_counts_and_csv(
+    monkeypatch, scale, expected_iterations, core_grid, dtype, fidelity, policy
 ):
+    monkeypatch.setattr(bench, "BLOCKING_POLICY", policy)
     output = SimpleNamespace(shape=(scale, scale), padded_shape=(scale, scale))
     input_a = SimpleNamespace(padded_shape=(scale, scale))
     device = SimpleNamespace(compute_with_storage_grid_size=lambda: SimpleNamespace(x=11, y=10), arch=lambda: None)
@@ -200,10 +202,22 @@ def test_manual_matmul_preserves_grid_batch_counts_and_csv(
     assert {float(row["precheck_relative_rmse"]) for row in rows} == {0.001}
     assert {row["input_generation"] for row in rows} == {bench.INPUT_GENERATION}
     assert {int(row["input_generation_chunk_elements"]) for row in rows} == {bench.HOST_RANDOM_CHUNK_ELEMENTS}
-    assert {row["blocking_policy"] for row in rows} == {"manual"}
+    expected_policy = policy if policy == "manual" or core_grid is None else "auto_grid"
+    assert {row["blocking_policy"] for row in rows} == {expected_policy}
     assert {(int(row["grid_x"]), int(row["grid_y"])) for row in rows} == {core_grid or (11, 10)}
     assert len(calls) == 1 + min(bench.NUM_WARMUP_ITERATIONS, expected_iterations) + 5 * expected_iterations
     for kwargs in calls:
+        assert kwargs["optional_output_tensor"] is output
+        assert kwargs["dtype"] == dtype
+        if policy == "oob":
+            # TTNN chooses everything; only an explicit grid constrains it.
+            assert "program_config" not in kwargs
+            if core_grid is None:
+                assert "core_grid" not in kwargs
+            else:
+                assert (kwargs["core_grid"].x, kwargs["core_grid"].y) == core_grid
+            assert all(row[column] == "" for row in rows for column in bench.BLOCKING_COLUMNS)
+            continue
         config = kwargs["program_config"]
         assert (config.compute_with_storage_grid_size.x, config.compute_with_storage_grid_size.y) == (
             core_grid or (11, 10)
@@ -211,10 +225,12 @@ def test_manual_matmul_preserves_grid_batch_counts_and_csv(
         assert {int(row["per_core_m_tiles"]) for row in rows} == {config.per_core_M}
         assert {int(row["out_block_w_tiles"]) for row in rows} == {config.out_block_w}
         assert {int(row["in0_block_w_tiles"]) for row in rows} == {config.in0_block_w}
-        assert kwargs["optional_output_tensor"] is output
-        assert kwargs["dtype"] == dtype
         assert "core_grid" not in kwargs
     assert len(checks) == 2
+
+
+def test_default_policy_is_out_of_box():
+    assert bench.BLOCKING_POLICY == "oob"
 
 
 @pytest.mark.parametrize("dtype", bench.TILE_BYTES)
