@@ -7,7 +7,15 @@ import csv
 
 import pytest
 
-from research.gemm.shapes import WORK_SCALES, fixed_flop_shapes, shape_metadata, write_manifest
+from research.gemm.shapes import (
+    GRID_ALIGNED_MIN_SCALE,
+    WORK_SCALES,
+    cohort_shapes,
+    fixed_flop_shapes,
+    grid_aligned_shape,
+    shape_metadata,
+    write_manifest,
+)
 
 
 @pytest.mark.parametrize("scale", WORK_SCALES)
@@ -61,3 +69,53 @@ def test_reject_unaligned_work_budget(scale):
 def test_reject_shape_outside_selected_work_budget():
     with pytest.raises(ValueError):
         shape_metadata((1024, 2048, 1024), 1024)
+
+
+def three_smooth(value):
+    for prime in (2, 3):
+        while value % prime == 0:
+            value //= prime
+    return value == 1
+
+
+@pytest.mark.parametrize("scale", [scale for scale in WORK_SCALES if scale >= GRID_ALIGNED_MIN_SCALE])
+def test_grid_aligned_twins_are_2d_without_prime_partitions(scale):
+    cohort = cohort_shapes(scale)
+    twins = [(shape, source) for family, shape, source in cohort if family == "grid_aligned"]
+    two_d = [(m, k, n) for m, k, n in fixed_flop_shapes(scale) if max(m, n) // min(m, n) <= 8]
+    assert [source for _, source in twins] == two_d and len(two_d) == 11
+    assert len({shape for shape, _ in twins}) == 11
+    for (m, k, n), _ in twins:
+        assert max(m, n) // min(m, n) <= 8
+        assert abs(m * k * n / scale**3 - 1) < 0.05
+        # TTNN's 2D default: M over 10 rows, N over 11 columns, K chunk Kt / 11.
+        mt, kt, nt = m // 32, k // 32, n // 32
+        assert m % 32 == k % 32 == n % 32 == 0
+        assert mt % 10 == nt % 11 == kt % 11 == 0
+        assert all(three_smooth(count) for count in (mt // 10, nt // 11, kt // 11))
+    for (m, k, n), source in twins:
+        row = shape_metadata((m, k, n), scale, source=source)
+        assert row["shape_family"] == "grid_aligned"
+        assert row["source_shape"] == "x".join(map(str, source))
+        assert row["useful_flops"] == 2 * m * k * n
+
+
+def test_1d_shapes_have_no_twin():
+    with pytest.raises(ValueError, match="1D"):
+        grid_aligned_shape((2048, 8192, 32768))
+
+
+def test_grid_aligned_cube_is_close_to_its_source():
+    assert grid_aligned_shape((32768, 32768, 32768)) == (30720, 33792, 33792)
+    assert grid_aligned_shape((2048, 2048, 2048)) == (1920, 2112, 2112)
+
+
+def test_small_scales_have_no_twins():
+    for scale in WORK_SCALES:
+        families = {family for family, _, _ in cohort_shapes(scale)}
+        assert families == ({"fixed_flops", "grid_aligned"} if scale >= GRID_ALIGNED_MIN_SCALE else {"fixed_flops"})
+
+
+def test_reject_mismatched_twin():
+    with pytest.raises(ValueError):
+        shape_metadata((1920, 2112, 2112), 4096, source=(4096, 4096, 4096))

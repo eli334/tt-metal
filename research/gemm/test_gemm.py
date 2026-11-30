@@ -19,7 +19,7 @@ import torch
 import ttnn
 
 from research.gemm.shapes import WORK_SCALES as DEFAULT_WORK_SCALES
-from research.gemm.shapes import METADATA_COLUMNS, fixed_flop_shapes, shape_metadata, write_manifest
+from research.gemm.shapes import METADATA_COLUMNS, cohort_shapes, shape_metadata, write_manifest
 
 # --- Experiment settings ---
 # Dimensions are elements; grid is (columns, rows).
@@ -331,7 +331,7 @@ def check_output(output, checks, max_relative_rmse=0.02):
 # --- One shape/grid case ---
 
 
-def run_case(device, shape, core_grid, dtype, math_fidelity, csv_file, work_scale):
+def run_case(device, shape, core_grid, dtype, math_fidelity, csv_file, work_scale, source=None):
     """Prepare, validate and time one case, then release its device tensors."""
     profile_with_tracy = os.getenv("GEMM_TRACY") == "1"
     if profile_with_tracy:
@@ -339,7 +339,7 @@ def run_case(device, shape, core_grid, dtype, math_fidelity, csv_file, work_scal
 
     m, k, n = shape
     # Resolve the work budget, repetition counts and allowed grid before allocating.
-    metadata = shape_metadata(shape, work_scale, TILE_BYTES[dtype])
+    metadata = shape_metadata(shape, work_scale, TILE_BYTES[dtype], source)
     iterations = max(1, min(NUM_MEASUREMENT_ITERATIONS, MAX_FLOPS_PER_BATCH // metadata["useful_flops"]))
     warmups = min(NUM_WARMUP_ITERATIONS, iterations)
     dram_allocation, dram_free = check_dram_capacity(device, shape, dtype)
@@ -495,17 +495,22 @@ def test_matmul_sweep(device):
     run_dir.mkdir(parents=True, exist_ok=True)
     results_path = run_dir / "samples.csv"
     # Save the complete shape inventory before dispatching the first case.
+    # Each scale runs its fixed-FLOP cohort, then any grid-aligned twins.
     cases = [
-        (scale, shape, dtype, fidelity)
+        (scale, shape, source, dtype, fidelity)
         for scale in dict.fromkeys(WORK_SCALES)
-        for shape in fixed_flop_shapes(scale)
+        for _, shape, source in cohort_shapes(scale)
         for dtype, fidelity in dict.fromkeys(PRECISION_CONFIGS)
     ]
     write_manifest(
         run_dir / "shapes.csv",
         [
-            dict(**shape_metadata(shape, scale, TILE_BYTES[dtype]), dtype=str(dtype), math_fidelity=str(fidelity))
-            for scale, shape, dtype, fidelity in cases
+            dict(
+                **shape_metadata(shape, scale, TILE_BYTES[dtype], source),
+                dtype=str(dtype),
+                math_fidelity=str(fidelity),
+            )
+            for scale, shape, source, dtype, fidelity in cases
         ],
         extra_columns=("dtype", "math_fidelity"),
     )
@@ -524,11 +529,11 @@ def test_matmul_sweep(device):
             + list(LAYOUT_COLUMNS)
         )
         case_number = 0
-        for scale, shape, dtype, fidelity in cases:
+        for scale, shape, source, dtype, fidelity in cases:
             for core_grid in CORE_GRIDS:
                 case_number += 1
                 print(
                     f"Case {case_number}/{len(cases) * len(CORE_GRIDS)}: "
                     f"S={scale}, M/K/N={shape}, {dtype}/{fidelity}"
                 )
-                run_case(device, shape, core_grid, dtype, fidelity, file, scale)
+                run_case(device, shape, core_grid, dtype, fidelity, file, scale, source)

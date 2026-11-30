@@ -11,21 +11,27 @@ import pytest
 import torch
 
 from research.gemm import test_gemm as bench
-from research.gemm.shapes import WORK_SCALES, fixed_flop_shapes
+from research.gemm.shapes import WORK_SCALES, cohort_shapes, fixed_flop_shapes
 
 
 def test_one_invocation_visits_every_scale(monkeypatch, tmp_path):
     visited = []
     monkeypatch.setenv("GEMM_RUN_DIR", str(tmp_path))
-    monkeypatch.setattr(bench, "run_case", lambda *args: visited.append((args[-1], args[1], args[2], args[3], args[4])))
+    monkeypatch.setattr(
+        bench, "run_case", lambda *args: visited.append((args[6], args[1], args[2], args[3], args[4], args[7]))
+    )
     bench.test_matmul_sweep(object())
+    shapes_per_pair = sum(len(cohort_shapes(scale)) for scale in WORK_SCALES)
     assert {case[0] for case in visited} == set(WORK_SCALES)
-    assert len(visited) == 13 * len(WORK_SCALES) * len(bench.CORE_GRIDS) * len(bench.PRECISION_CONFIGS)
+    assert len(visited) == shapes_per_pair * len(bench.CORE_GRIDS) * len(bench.PRECISION_CONFIGS)
     assert {(case[3], case[4]) for case in visited} == set(bench.PRECISION_CONFIGS)
-    assert all(2 * m * k * n == 2 * scale**3 for scale, (m, k, n), *_ in visited)
+    fixed = [case for case in visited if case[1] == case[5]]
+    assert len(fixed) == 13 * len(WORK_SCALES) * len(bench.CORE_GRIDS) * len(bench.PRECISION_CONFIGS)
+    assert all(2 * m * k * n == 2 * scale**3 for scale, (m, k, n), *_ in fixed)
     with (tmp_path / "shapes.csv").open() as file:
         manifest = list(csv.DictReader(file))
-    assert len(manifest) == 351
+    assert len(manifest) == shapes_per_pair * len(bench.PRECISION_CONFIGS) == 438
+    assert {row["shape_family"] for row in manifest} == {"fixed_flops", "grid_aligned"}
     assert {int(row["work_scale"]) for row in manifest} == set(WORK_SCALES)
     assert {(row["dtype"], row["math_fidelity"]) for row in manifest} == {
         (str(dtype), str(fidelity)) for dtype, fidelity in bench.PRECISION_CONFIGS
@@ -160,7 +166,7 @@ def test_bfp4_rounding_budget_preserves_corruption_checks(monkeypatch, corruptio
             bench.check_output(output, checks, limit)
 
 
-@pytest.mark.parametrize("scale, expected_iterations", [(512, 20), (16384, 2), (55296, 1)])
+@pytest.mark.parametrize("scale, expected_iterations", [(512, 20), (16384, 2), (32768, 1)])
 @pytest.mark.parametrize("core_grid", [None, (4, 4)])
 @pytest.mark.parametrize("dtype, fidelity", bench.PRECISION_CONFIGS)
 @pytest.mark.parametrize("policy", ["oob", "manual"])

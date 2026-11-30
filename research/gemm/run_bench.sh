@@ -31,7 +31,11 @@ if [[ "$GEMM_TRACY" == "1" ]]; then
     export TT_METAL_PROFILER_DIR="$PWD/$GEMM_RUN_DIR/profiler"
     # Keep captures for the GUI; use Tracy's own setting to opt into its web viewer.
     export TRACY_NO_WEB_SERVER="${TRACY_NO_WEB_SERVER:-1}"
-    python -m tracy -r -p --check-exit-code --dump-device-data-mid-run -o "$TT_METAL_PROFILER_DIR" \
+    # A capture holds at most 32K source locations and each device zone takes one, so
+    # larger sweeps truncate silently. The ops report comes from the device CSVs, not
+    # the capture, so keeping device zones out of the .tracy file loses no measurements.
+    python -m tracy -r -p --check-exit-code --dump-device-data-mid-run --disable-device-data-push-to-tracy \
+        -o "$TT_METAL_PROFILER_DIR" \
         -m pytest research/gemm/test_gemm.py::test_matmul_sweep -xvs --timeout="$timeout_seconds" "$@"
     python research/gemm/plot.py "$GEMM_RUN_DIR/samples.csv" --require-device --update-csv
 else

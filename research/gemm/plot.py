@@ -219,8 +219,11 @@ def draw_by_shape(ax, data, title, grid):
     ax.set_title(title, fontsize=12, fontweight="bold")
 
 
-def plot_all_scales(data, path, config, comparison):
-    """One image per comparison, with a separate panel for each work scale."""
+def plot_all_scales(data, path, config, comparison, maximum=None):
+    """One image per comparison, with a separate panel for each work scale.
+
+    `maximum` fixes the throughput axis so separate images share one scale.
+    """
     if comparison not in ("shape", "grid"):
         raise ValueError(f"Unknown comparison: {comparison}")
     if not data["device_tflops"].notna().any():
@@ -238,7 +241,9 @@ def plot_all_scales(data, path, config, comparison):
         shape = BASELINE_SHAPE
         if key is not None:
             family, scale = key
-            title = f"S = {int(scale)} · {format_flops(2 * int(scale) ** 3)} per GEMM"
+            # Grid-aligned twins are within 5% of their cohort's FLOPs, not equal to them.
+            approximate = "≈" if family != "fixed_flops" else ""
+            title = f"S = {int(scale)} · {approximate}{format_flops(2 * int(scale) ** 3)} per GEMM"
             if families > 1:
                 title = f"{family} · {title}"
             if shape is None and ((subset.m == scale) & (subset.k == scale) & (subset.n == scale)).any():
@@ -253,7 +258,7 @@ def plot_all_scales(data, path, config, comparison):
         else:
             draw_by_grid(ax, subset, title, shape)
     # Keep the throughput scale and legend consistent across all panels.
-    maximum = data["device_tflops"].max()
+    maximum = maximum or data["device_tflops"].max()
     axes[0, 0].set_ylim(0, maximum * 1.1)
     for ax in axes[:, 1:].flat:
         ax.set_ylabel("")
@@ -323,11 +328,19 @@ def main():
     else:
         # The legend already names each dtype / fidelity pair.
         name, config = "precision", ""
-    if "out_block_h_tiles" in data and data[["out_block_h_tiles", "out_block_w_tiles"]].drop_duplicates().shape[0] == 1:
-        h, w = data.iloc[0][["out_block_h_tiles", "out_block_w_tiles"]]
+    # Out-of-box rows leave block columns empty; TTNN's choice is in the ops report.
+    blocks = data[["out_block_h_tiles", "out_block_w_tiles"]].dropna() if "out_block_h_tiles" in data else None
+    if blocks is not None and len(blocks) == len(data) and blocks.drop_duplicates().shape[0] == 1:
+        h, w = blocks.iloc[0]
         config += f"{' · ' if config else ''}output blocks: {int(h)} × {int(w)} tiles"
-    plot_all_scales(data, output_dir / f"{name}_by_shape.png", config, "shape")
-    plot_all_scales(data, output_dir / f"{name}_by_grid.png", config, "grid")
+    # One image per shape family keeps panels readable; fixed-FLOP images keep their names.
+    families = data.groupby("shape_family", sort=True) if "shape_family" in data else [("fixed_flops", data)]
+    for family, subset in families:
+        stem = name if family == "fixed_flops" else f"{name}_{family}"
+        heading = config if family == "fixed_flops" else f"{family}{' · ' if config else ''}{config}"
+        maximum = data["device_tflops"].max()
+        plot_all_scales(subset, output_dir / f"{stem}_by_shape.png", heading, "shape", maximum)
+        plot_all_scales(subset, output_dir / f"{stem}_by_grid.png", heading, "grid", maximum)
 
 
 if __name__ == "__main__":

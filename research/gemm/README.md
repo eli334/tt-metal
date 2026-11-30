@@ -21,16 +21,17 @@ Every run uses ordinary GEMM execution. TTNN command trace capture/replay is
 omitted. `GEMM_TRACY` controls profiling, not command replay.
 
 Edit `WORK_SCALES` and `CORE_GRIDS` near the top of `test_gemm.py` to change the
-sweep. One invocation runs every selected fixed-FLOP cohort from `shapes.py`
-for every pair in `PRECISION_CONFIGS`. Memory placement and iteration counts
+sweep. One invocation runs every selected cohort from `shapes.py`, fixed-FLOP
+shapes then their grid-aligned twins, for every pair in `PRECISION_CONFIGS`. Memory placement and iteration counts
 are defined in the benchmark too. Shapes stay fixed when the grid changes. `None` allows the
 available compute grid; small shapes may use fewer cores. Profiling does not
-restrict the sweep to a single case. The default nine scales and
-`CORE_GRIDS=[None]` select 117 shapes and three precision pairs: 351 cases,
-1,755 batch rows and 20,475 measured matmuls. The runner produces two combined
-images: `precision_by_shape.png` contains all shape panels, and
-`precision_by_grid.png` contains all core-grid scaling panels. Each image
-arranges the nine work scales in a 3x3 grid with a shared device-TFLOPS axis,
+restrict the sweep to a single case. The default seven scales and
+`CORE_GRIDS=[None]` select 146 shapes (91 fixed-FLOP, 55 grid-aligned) and three
+precision pairs: 438 cases, 2,190 batch rows and 30,480 measured matmuls. The runner produces
+images per shape family: `precision_by_shape.png` and `precision_by_grid.png` for
+fixed-FLOP shapes, and `precision_grid_aligned_by_shape.png` and
+`precision_grid_aligned_by_grid.png` for the twins. Each image gives every work
+scale its own panel. All images share one device-TFLOPS axis,
 overlaying the three precision pairs within each panel. Host timing remains in
 the CSV and console summary.
 
@@ -48,11 +49,38 @@ together. Earlier BF16 runs used HiFi2; add that pair to `PRECISION_CONFIGS` for
 a direct comparison with those measurements.
 
 Each case has five measured batches. Matmuls per batch are 20 for S=512 through
-8192, two for S=16384, and one for S=32768, 49152 and 55296. This is a deterministic
+8192, two for S=16384, and one for S=32768. This is a deterministic
 FLOP-based limit shared by all shapes within a cohort. Warmups are the smaller of
 five and the matmuls per batch. Both counts are recorded in the CSV and the
 actual measured count is included in each Tracy signpost. The default whole-test
 timeout is eight hours; `GEMM_TIMEOUT_SECONDS` overrides it.
+
+## Grid-aligned twins
+
+The out-of-box run's cliffs track two choices in TTNN's default 2D config on the
+11x10 grid: a K chunk of Kt/11 only when Kt divides by 11 (otherwise 1), and
+blocks that must divide each core's ceil(Mt/10) x ceil(Nt/11) tiles, which are
+often prime. For S >= 2048, each of the 11 fixed-FLOP shapes on the 2D path gets
+a nearby twin (`shape_family=grid_aligned`, `source_shape` names the original):
+
+- K is on mamf-finder's K lattice (multiples of 352), so TTNN asks for a K chunk
+  of Kt/11.
+- M is a multiple of 320 (32 x 10 rows) and N of 352 (32 x 11 columns), so every
+  core owns the same whole number of tiles.
+- Mt/10, Nt/11 and Kt/11 have only factors 2 and 3, so when L1 forces smaller
+  blocks or K chunks, TTNN always has divisors to fall back to.
+
+For power-of-two sources this is usually M x 15/16 and K, N x 33/32, e.g.
+`(4096,4096,4096)` -> `(3840,4224,4224)`, at 0.997 of S^3 FLOPs; all twins are
+within the 5% limit `grid_aligned_shape` enforces. Compare throughput, not time.
+The two M:N = 16 shapes per scale take TTNN's 1D path, whose K chunk is 2
+regardless of the grid, so they have no twin. Below S=2048 per-core counts are 1-3 tiles and twins collapse onto one
+another, so small scales have none.
+
+**Use ttnn device 1 or 2 for runs that include twins.** Every 2D twin has
+Kt divisible by 11, the case where FP32 Dest accumulation with TTNN's default
+half-sync Dest hung ttnn devices 0 and 3 in mamf-finder; devices 1 and 2 never hung.
+This benchmark keeps the default sync mode so the config stays out-of-box.
 
 ## Fixed-FLOP shapes (Family B)
 
@@ -72,22 +100,21 @@ card; `--scale` restricts the listing and `--csv` saves a new inventory:
 
 ```bash
 python -m research.gemm.shapes
-python -m research.gemm.shapes --scale 512 55296 --csv /tmp/gemm-shapes.csv
+python -m research.gemm.shapes --scale 512 32768 --csv /tmp/gemm-shapes.csv
 ```
 
-The catalog covers S = 512, 1024, 2048, 4096, 8192, 16384, 32768, 49152, 55296.
-Examples of logical BF16 A+B+C footprints are:
+The catalog covers S = 512, 1024, 2048, 4096, 8192, 16384, 32768. S=49152 and
+55296 were dropped after the 10-28 runs: they dominated run time and host
+staging, and S=32768 already shows the clock-limited regime. Examples of logical BF16 A+B+C footprints are:
 
 | S | FLOPs per GEMM | Footprint range (GiB) |
 |---|---:|---:|
 | 512 | 268,435,456 | 0.001465–0.002563 |
 | 8192 | 1,099,511,627,776 | 0.375–0.65625 |
-| 32768 | 70,368,744,177,664 | 6–10.5 |
-| 49152 | 237,494,511,599,616 | 13.5–23.625 |
-| 55296 | 338,151,365,148,672 | 17.085938–29.900391 |
+| 32768 | 70,368,744,177,664 | 6–10.92 |
 
-The largest cohort is intended to approach one p150's memory capacity. For
-example, `(13824,55296,221184)` uses 29.900391 GiB. The p150 has
+The largest shape, the S=32768 aligned twin `(7680,135168,33792)`, uses
+10.92 GiB, about a third of the p150's
 [32 GB GDDR6](https://github.com/tenstorrent/tenstorrent.github.io/blob/main/core/aibs/blackhole/index.md).
 These estimates exclude runtime reservations, allocation padding, temporary
 buffers, and host reference storage. The four cards' memory is not pooled by
@@ -193,8 +220,9 @@ Each invocation creates one directory with a readable New York timestamp:
 results/<run-id>/
   shapes.csv                       # shapes, precision pairs, FLOP budgets, tiled payloads
   samples.csv
-  precision_by_shape.png           # all scales, with a curve per precision pair
-  precision_by_grid.png            # all scales' core-grid scaling comparisons
+  precision_by_shape.png           # fixed-FLOP scales, with a curve per precision pair
+  precision_by_grid.png            # fixed-FLOP scales' core-grid scaling comparisons
+  precision_grid_aligned_by_*.png  # the same two views for grid-aligned twins
   profiler/                         # when profiling is enabled
     .logs/
       tracy_profile_log_host.tracy
@@ -222,13 +250,14 @@ The final CSV records both metrics explicitly:
 | `device_tflops` | Useful FLOPs divided by device kernel time |
 | `core_count`, `device_samples`, `device_id` | Validated profiler metadata |
 | `profiling_enabled` | Whether device profiling was collected |
-| `shape_family`, `work_scale`, `useful_flops` | Fixed-FLOP cohort identity and work |
+| `work_scale`, `useful_flops` | Cohort scale S and the shape's actual FLOPs |
 | `input_elements`, `output_elements`, `tensor_elements`, `logical_bytes` | Logical element counts and unbanked tiled payload for the selected dtype, including BFP exponents |
 | `padded_m`, `padded_k`, `padded_n` | Actual padded tensor dimensions |
 | `measurement_iterations`, `warmup_iterations` | Effective repetition counts for that cohort |
 | `validation_mode`, `validation_elements` | Full-output or sampled-tile checks and number of checked elements |
 | `dram_tensor_allocation_bytes`, `dram_free_bytes_before` | Estimated tile-page allocation and available DRAM before the case |
 | `input_generation`, `input_generation_chunk_elements` | `torch_float32_chunked_to_bfloat16` and the maximum FP32 scratch element count; older runs used `torch_bfloat16` |
+| `shape_family` / `source_shape` | `fixed_flops`, or `grid_aligned` with the fixed-FLOP shape it was derived from (`MxKxN`) |
 | `blocking_policy` | `oob` (TTNN default, full grid), `auto_grid` (TTNN default, explicit grid) or `manual` (fixed reuse policy); older runs include `reuse` |
 | `per_core_m_tiles`, `per_core_n_tiles`, `grid_padding_tiles` | Rounded per-core ownership and extra output tiles in partial edge blocks |
 | `out_block_h_tiles`, `out_block_w_tiles`, `out_subblock_h_tiles`, `out_subblock_w_tiles`, `in0_block_w_tiles` | Effective output/register blocks and K chunk |
