@@ -82,6 +82,42 @@ Kt divisible by 11, the case where FP32 Dest accumulation with TTNN's default
 half-sync Dest hung ttnn devices 0 and 3 in mamf-finder; devices 1 and 2 never hung.
 This benchmark keeps the default sync mode so the config stays out-of-box.
 
+## Power, current and clock telemetry
+
+The benchmark samples the card's ARC firmware through `tt_umd` every 10 ms for the
+whole run, as mamf-finder does. `research/gemm/telemetry.py` maps the ttnn device id
+to its PCI device through the cluster descriptor and confirms the board id, since
+ttnn ids are not PCI numbers. It opens the reader before the `device` fixture takes
+the card. `GEMM_TELEMETRY=0` disables it; otherwise a telemetry failure stops the sweep.
+
+| Column | Tag | Meaning |
+|---|---|---|
+| `tdp_w` | `TDP` | Power in whole watts; its limit is `TDP_LIMIT_MAX` (150 W here), separate from the 300 W `BOARD_POWER_LIMIT` |
+| `tdc_a` | `TDC` | Current in whole amps; limit `TDC_LIMIT_MAX` (200 A) |
+| `aiclk_mhz` | `AICLK` | Tensix clock |
+| `vcore_mv` | `VCORE` | Core voltage |
+| `asic_temp_c` | `ASIC_TEMPERATURE` | 16.16 fixed point |
+| `arb_max_mhz`, `arb_max_index` | `AICLK_ARB_MAX` | The clock cap and the index of the firmware arbiter setting it (low and high 16 bits) |
+
+Arbiter names are not defined in tt-metal or UMD, so the index is recorded raw. At
+idle the p150 reports arbiter 8 at 1350 MHz; a different index under load identifies
+a different limiter.
+
+Outputs:
+
+- `telemetry.csv`: every sample with its `perf_counter` time, case number, and
+  phase (`prepare`, `precheck`, `warmup`, `batch`, `between_batches`, `postcheck`,
+  `idle`) and batch.
+- `telemetry_limits.csv`: limits read once per run, including `UPDATE_TELEM_SPEED`
+  (100, apparently the firmware's update period in ms).
+- `samples.csv`: each batch row summarizes the samples inside its host-timed
+  window: count, mean and max power and current, mean and min clock, mean voltage,
+  max temperature, and the lowest arbiter cap with its index.
+
+The firmware updates about every 100 ms, so batches shorter than that (S <= 2048)
+can hold no samples, or values from before the batch. Use the case-level samples in
+`telemetry.csv` for those.
+
 ## Fixed-FLOP shapes (Family B)
 
 For cubic-equivalent side S, the cohort contains `(S,S,S)` and all six
@@ -220,6 +256,8 @@ Each invocation creates one directory with a readable New York timestamp:
 results/<run-id>/
   shapes.csv                       # shapes, precision pairs, FLOP budgets, tiled payloads
   samples.csv
+  telemetry.csv                    # 10 ms power/current/clock samples, labelled by case and phase
+  telemetry_limits.csv             # firmware limits read once per run
   precision_by_shape.png           # fixed-FLOP scales, with a curve per precision pair
   precision_by_grid.png            # fixed-FLOP scales' core-grid scaling comparisons
   precision_grid_aligned_by_*.png  # the same two views for grid-aligned twins

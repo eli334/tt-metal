@@ -20,7 +20,7 @@ def test_one_invocation_visits_every_scale(monkeypatch, tmp_path):
     monkeypatch.setattr(
         bench, "run_case", lambda *args: visited.append((args[6], args[1], args[2], args[3], args[4], args[7]))
     )
-    bench.test_matmul_sweep(object())
+    bench.test_matmul_sweep(None, object())
     shapes_per_pair = sum(len(cohort_shapes(scale)) for scale in WORK_SCALES)
     assert {case[0] for case in visited} == set(WORK_SCALES)
     assert len(visited) == shapes_per_pair * len(bench.CORE_GRIDS) * len(bench.PRECISION_CONFIGS)
@@ -170,10 +170,22 @@ def test_bfp4_rounding_budget_preserves_corruption_checks(monkeypatch, corruptio
 @pytest.mark.parametrize("core_grid", [None, (4, 4)])
 @pytest.mark.parametrize("dtype, fidelity", bench.PRECISION_CONFIGS)
 @pytest.mark.parametrize("policy", ["oob", "manual"])
+@pytest.mark.parametrize("with_telemetry", [False, True])
 def test_matmul_preserves_grid_batch_counts_and_csv(
-    monkeypatch, scale, expected_iterations, core_grid, dtype, fidelity, policy
+    monkeypatch, scale, expected_iterations, core_grid, dtype, fidelity, policy, with_telemetry
 ):
     monkeypatch.setattr(bench, "BLOCKING_POLICY", policy)
+    windows, phases = [], []
+    telemetry = (
+        SimpleNamespace(
+            check=lambda: None,
+            set_phase=lambda name, batch="": phases.append((name, batch)),
+            summarize=lambda start, end: windows.append((start, end))
+            or dict.fromkeys(bench.TELEMETRY_COLUMNS, 7) | dict(telemetry_samples=3),
+        )
+        if with_telemetry
+        else None
+    )
     output = SimpleNamespace(shape=(scale, scale), padded_shape=(scale, scale))
     input_a = SimpleNamespace(padded_shape=(scale, scale))
     device = SimpleNamespace(compute_with_storage_grid_size=lambda: SimpleNamespace(x=11, y=10), arch=lambda: None)
@@ -193,12 +205,21 @@ def test_matmul_preserves_grid_batch_counts_and_csv(
     timer = iter(range(2 * bench.NUM_MEASUREMENT_BATCHES))
     monkeypatch.setattr(bench, "perf_counter", lambda: next(timer))
     file = io.StringIO()
-    bench.run_case(device, (scale, scale, scale), core_grid, dtype, fidelity, file, scale)
+    bench.run_case(device, (scale, scale, scale), core_grid, dtype, fidelity, file, scale, None, telemetry)
     names = ["m", "k", "n", "grid_x", "grid_y", "dtype", "math_fidelity", "batch", "host_time_us", "host_tflops"]
-    names += list(bench.METADATA_COLUMNS) + list(bench.LAYOUT_COLUMNS)
+    names += list(bench.METADATA_COLUMNS) + list(bench.LAYOUT_COLUMNS) + list(bench.TELEMETRY_COLUMNS)
     rows = list(csv.DictReader(io.StringIO(file.getvalue()), fieldnames=names))
     assert len(rows) == bench.NUM_MEASUREMENT_BATCHES
     assert all(None not in row for row in rows)
+    if with_telemetry:
+        # Each batch is summarized over exactly its host-timed window.
+        assert windows == [(2 * batch, 2 * batch + 1) for batch in range(bench.NUM_MEASUREMENT_BATCHES)]
+        assert [batch for name, batch in phases if name == "batch"] == list(range(1, 6))
+        assert phases[0] == ("precheck", "") and phases[-1] == ("postcheck", "")
+        assert {int(row["telemetry_samples"]) for row in rows} == {3}
+        assert {float(row["aiclk_mhz_mean"]) for row in rows} == {7}
+    else:
+        assert all(row[column] == "" for row in rows for column in bench.TELEMETRY_COLUMNS)
     assert {int(row["measurement_iterations"]) for row in rows} == {expected_iterations}
     assert {float(row["host_time_us"]) for row in rows} == {1e6 / expected_iterations}
     assert {int(row["work_scale"]) for row in rows} == {scale}

@@ -20,6 +20,8 @@ import ttnn
 
 from research.gemm.shapes import WORK_SCALES as DEFAULT_WORK_SCALES
 from research.gemm.shapes import METADATA_COLUMNS, cohort_shapes, shape_metadata, write_manifest
+from research.gemm.telemetry import BATCH_COLUMNS as TELEMETRY_COLUMNS
+from research.gemm.telemetry import TelemetrySampler, open_reader
 
 # --- Experiment settings ---
 # Dimensions are elements; grid is (columns, rows).
@@ -331,7 +333,7 @@ def check_output(output, checks, max_relative_rmse=0.02):
 # --- One shape/grid case ---
 
 
-def run_case(device, shape, core_grid, dtype, math_fidelity, csv_file, work_scale, source=None):
+def run_case(device, shape, core_grid, dtype, math_fidelity, csv_file, work_scale, source=None, telemetry=None):
     """Prepare, validate and time one case, then release its device tensors."""
     profile_with_tracy = os.getenv("GEMM_TRACY") == "1"
     if profile_with_tracy:
@@ -423,11 +425,17 @@ def run_case(device, shape, core_grid, dtype, math_fidelity, csv_file, work_scal
             **matmul_options,
         )
 
+    def phase(name, batch=""):
+        if telemetry is not None:
+            telemetry.set_phase(name, batch)
+
     try:
         # Compile and check correctness before timing.
+        phase("precheck")
         matmul()
         precheck_rmse = check_output(output, checks, max_relative_rmse)
         # Finish warmup before collecting any measured batches.
+        phase("warmup")
         for _ in range(warmups):
             matmul()
         ttnn.synchronize_device(device)
@@ -441,30 +449,46 @@ def run_case(device, shape, core_grid, dtype, math_fidelity, csv_file, work_scal
                     f"{label}-start",
                     f"dtype={dtype} fidelity={math_fidelity} iterations={iterations} work_scale={work_scale}",
                 )
+            phase("batch", batch + 1)
             # Measure submission plus completion, divided by the number of GEMMs.
             start = perf_counter()
             for _ in range(iterations):
                 matmul()
             ttnn.synchronize_device(device)
-            seconds_per_matmul = (perf_counter() - start) / iterations
+            end = perf_counter()
+            seconds_per_matmul = (end - start) / iterations
+            phase("between_batches")
             if profile_with_tracy:
                 signpost(f"{label}-end")
             times.append(seconds_per_matmul)
             tflops = 2 * m * k * n / seconds_per_matmul / 1e12
+            # Board telemetry sampled within this batch's host-timed window.
+            if telemetry is None:
+                power = dict.fromkeys(TELEMETRY_COLUMNS, "")
+            else:
+                telemetry.check()
+                power = telemetry.summarize(start, end)
             # Flush each completed batch so interrupted runs retain partial results.
             writer.writerow(
                 [m, k, n, grid_x, grid_y, dtype, math_fidelity, batch + 1, seconds_per_matmul * 1e6, tflops]
                 + [metadata[column] for column in METADATA_COLUMNS]
                 + layout
                 + [max_relative_rmse, precheck_rmse]
+                + [power[column] for column in TELEMETRY_COLUMNS]
             )
             csv_file.flush()
+            telemetry_summary = (
+                f", {power['aiclk_mhz_mean']:.0f} MHz, {power['tdp_w_mean']:.0f} W, {power['tdc_a_mean']:.0f} A"
+                if power["telemetry_samples"]
+                else ""
+            )
             print(
                 f"Batch {batch + 1}: {seconds_per_matmul * 1e6:.2f} us/matmul, {tflops:.3f} TFLOPS "
-                f"(host-observed, {iterations} matmuls)"
+                f"(host-observed, {iterations} matmuls){telemetry_summary}"
             )
 
         # Recheck results and drain device profiling after all timed work.
+        phase("postcheck")
         check_output(output, checks, max_relative_rmse)
         if profile_with_tracy:
             # Use Tracy's supported mid-run dump outside timing so larger sweeps fit.
@@ -484,16 +508,46 @@ def run_case(device, shape, core_grid, dtype, math_fidelity, csv_file, work_scal
 # --- Pytest entry point and sweep output ---
 
 
+@pytest.fixture
+def telemetry(request):
+    """Sampler for the benchmarked card, opened before the device fixture takes it.
+
+    Requested ahead of `device` in the test signature. GEMM_TELEMETRY=0 disables it.
+    """
+    if os.getenv("GEMM_TELEMETRY", "1") != "1":
+        yield None
+        return
+    read, source = open_reader(request.config.getoption("device_id"))
+    sampler = TelemetrySampler(read)
+    sampler.source = source  # Keeps the UMD device alive alongside its reader.
+    try:
+        yield sampler
+    finally:
+        sampler.stop()
+
+
 @pytest.mark.skipif(
     os.getenv("TTNN_RUN_GEMM_BENCHMARK") != "1",
     reason="Run research/gemm/run_bench.sh or set TTNN_RUN_GEMM_BENCHMARK=1",
 )
-def test_matmul_sweep(device):
+def test_matmul_sweep(telemetry, device):
     """Run every selected shape/grid case into one uniquely named results directory."""
     run_id = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d_%H-%M-%S-%f_%Z")
     run_dir = Path(os.getenv("GEMM_RUN_DIR") or RESULTS_DIR / run_id)
     run_dir.mkdir(parents=True, exist_ok=True)
     results_path = run_dir / "samples.csv"
+    if telemetry is not None:
+        # Limits once per run; raw samples stream to telemetry.csv throughout.
+        limits = telemetry.limits()
+        print(
+            f"Telemetry: PCI {telemetry.source['pci']}, board {telemetry.source['board']}, "
+            + ", ".join(f"{name}={value}" for name, value in limits.items())
+        )
+        with (run_dir / "telemetry_limits.csv").open("x", newline="") as file:
+            limits_writer = csv.DictWriter(file, fieldnames=["pci", "board", *limits])
+            limits_writer.writeheader()
+            limits_writer.writerow(dict(pci=telemetry.source["pci"], board=telemetry.source["board"], **limits))
+        telemetry.start(run_dir / "telemetry.csv")
     # Save the complete shape inventory before dispatching the first case.
     # Each scale runs its fixed-FLOP cohort, then any grid-aligned twins.
     cases = [
@@ -527,6 +581,7 @@ def test_matmul_sweep(device):
             ["m", "k", "n", "grid_x", "grid_y", "dtype", "math_fidelity", "batch", "host_time_us", "host_tflops"]
             + list(METADATA_COLUMNS)
             + list(LAYOUT_COLUMNS)
+            + list(TELEMETRY_COLUMNS)
         )
         case_number = 0
         for scale, shape, source, dtype, fidelity in cases:
@@ -536,4 +591,8 @@ def test_matmul_sweep(device):
                     f"Case {case_number}/{len(cases) * len(CORE_GRIDS)}: "
                     f"S={scale}, M/K/N={shape}, {dtype}/{fidelity}"
                 )
-                run_case(device, shape, core_grid, dtype, fidelity, file, scale, source)
+                if telemetry is not None:
+                    telemetry.set_case(case_number)
+                run_case(device, shape, core_grid, dtype, fidelity, file, scale, source, telemetry)
+                if telemetry is not None:
+                    telemetry.set_phase("idle")
