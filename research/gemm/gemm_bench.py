@@ -479,7 +479,8 @@ def run_case(device, shape, core_grid, dtype, math_fidelity, csv_file, work_scal
             )
             csv_file.flush()
             telemetry_summary = (
-                f", {power['aiclk_mhz_mean']:.0f} MHz, {power['tdp_w_mean']:.0f} W, {power['tdc_a_mean']:.0f} A"
+                f", {power['aiclk_mhz_mean']:.0f} MHz, core {power['tdp_w_mean']:.0f} W / {power['tdc_a_mean']:.0f} A, "
+                f"board input {power['input_w_mean']:.0f} W"
                 if power["telemetry_samples"]
                 else ""
             )

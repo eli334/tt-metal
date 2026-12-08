@@ -11,12 +11,59 @@ batch also gets a summary of the samples inside its host-timed window.
 Readings are only as fresh as the firmware's own updates (UPDATE_TELEM_SPEED,
 apparently milliseconds; 100 on the p150s tested). A window shorter than that can
 hold zero samples, or values from before the window began.
+
+Clock throttling on these cards is decided by the ARC firmware (tenstorrent/
+tt-zephyr-platforms, lib/tenstorrent/bh_arc/throttler.c and aiclk_ppm.c; checked
+against v19.15.0, the bundle on the p150s tested). With Doppler enabled, the TDP,
+TDC and board-power throttlers are disabled. The doppler_slow throttler instead
+caps AICLK from a 1000-sample (1 ms DVFS loop, so 1 s) moving average of board
+input power (INPUT_POWER) against BOARD_POWER_LIMIT.
 """
 
 import csv
 import threading
 from collections import deque
 from time import perf_counter
+
+# Firmware telemetry tag numbers missing from tt_umd's TelemetryTag enum, from the
+# firmware tag table (tools/scaleout/kmd_triage/kmd_triage.cpp). open_reader checks
+# that tt_umd's numbering agrees with that table before using them.
+FIRMWARE_TAGS = {
+    "INPUT_POWER": 54,
+    "AICLK_PPM_INFO": 69,
+    "KERNEL_THROTTLER": 75,
+    "NOP_START_COUNT": 76,
+    "NOP_ON_DURATION": 77,
+    "FW_ACTIVE_CONFIG_0": 79,
+}
+NUMBERING_CHECK = {
+    "TDP": 7,
+    "TDC": 8,
+    "AICLK": 14,
+    "FLASH_BUNDLE_VERSION": 28,
+    "BOARD_POWER_LIMIT": 53,
+    "AICLK_ARB_MAX": 66,
+}
+
+# enum aiclk_arb_max in the firmware's aiclk_ppm.h (order fixed for compatibility).
+# The firmware reports the last enabled arbiter tied at the lowest cap, so at
+# idle, with every arbiter at fmax, the index is the highest enabled one and
+# means nothing; it names the limiter only when the cap is below fmax.
+ARB_MAX_NAMES = (
+    "fmax",
+    "tdp",
+    "fast_tdc",
+    "tdc",
+    "thm",
+    "board_power",
+    "voltage",
+    "gddr_thm",
+    "doppler_slow",
+    "doppler_critical",
+    "host_fmax",
+)
+# enum targ_freq_reason in aiclk_ppm.h.
+PPM_REASONS = ("min_arb", "max_arb", "fmin", "sweep", "forced")
 
 # Polled continuously: column -> (telemetry tag, decode from the raw 32-bit entry).
 SAMPLED = {
@@ -28,6 +75,14 @@ SAMPLED = {
     # The winning max arbiter caps AICLK: frequency in the low half, arbiter index in the high.
     "arb_max_mhz": ("AICLK_ARB_MAX", lambda raw: raw & 0xFFFF),
     "arb_max_index": ("AICLK_ARB_MAX", lambda raw: raw >> 16),
+    # Board input power as the firmware's Doppler throttler sees it, in whole watts.
+    "input_w": ("INPUT_POWER", float),
+    # Why the firmware chose its AICLK target: reason in the high half, arbiter in the low.
+    "ppm_reason": ("AICLK_PPM_INFO", lambda raw: raw >> 16),
+    "ppm_arbiter": ("AICLK_PPM_INFO", lambda raw: raw & 0xFFFF),
+    # Kernel NOP throttling, which slows Tensix cores without changing AICLK.
+    "nop_starts": ("NOP_START_COUNT", int),
+    "nop_on_ms": ("NOP_ON_DURATION", int),
 }
 # Read once per run.
 LIMITS = {
@@ -40,6 +95,16 @@ LIMITS = {
     "throttle_temp_c": ("THM_LIMIT_THROTTLE", float),
     "update_telem_speed": ("UPDATE_TELEM_SPEED", float),
     "enabled_max_arbiters": ("ENABLED_MAX_ARB", lambda raw: f"0x{raw:x}"),
+    "enabled_max_arbiter_names": (
+        "ENABLED_MAX_ARB",
+        lambda raw: "+".join(name for bit, name in enumerate(ARB_MAX_NAMES) if raw >> bit & 1),
+    ),
+    "flash_bundle_version": (
+        "FLASH_BUNDLE_VERSION",
+        lambda raw: ".".join(str(raw >> s & 0xFF) for s in (24, 16, 8, 0)),
+    ),
+    "kernel_throttler": ("KERNEL_THROTTLER", lambda raw: f"0x{raw:x}"),
+    "fw_active_config_0": ("FW_ACTIVE_CONFIG_0", lambda raw: f"0x{raw:x}"),
 }
 RAW_COLUMNS = ("host_s", "case", "phase", "batch", *SAMPLED)
 # Per timed batch, appended to samples.csv.
@@ -55,6 +120,9 @@ BATCH_COLUMNS = (
     "asic_temp_c_max",
     "arb_max_mhz_min",
     "arb_max_index",
+    "input_w_mean",
+    "input_w_max",
+    "nop_starts",
 )
 DEFAULT_INTERVAL_S = 0.01
 RECENT_SAMPLES = 100_000  # About 17 minutes at the default interval; far longer than any batch.
@@ -81,7 +149,13 @@ def open_reader(device_id):
     if umd.get_board_id() != board:
         raise RuntimeError(f"ttnn device {device_id}: PCI {pci} has board {umd.get_board_id()}, expected {board}")
     reader = umd.get_arc_telemetry_reader()
-    tags = {name: int(getattr(tt_umd.TelemetryTag, name)) for name, _ in [*SAMPLED.values(), *LIMITS.values()]}
+    for name, number in NUMBERING_CHECK.items():
+        if int(getattr(tt_umd.TelemetryTag, name)) != number:
+            raise RuntimeError(f"tt_umd numbers {name} differently from the firmware tag table; update FIRMWARE_TAGS")
+    tags = {
+        name: FIRMWARE_TAGS[name] if name in FIRMWARE_TAGS else int(getattr(tt_umd.TelemetryTag, name))
+        for name, _ in [*SAMPLED.values(), *LIMITS.values()]
+    }
     # Keep the UMD device alive as long as its reader.
     return (lambda tag: reader.read_entry(tags[tag])), dict(pci=pci, board=f"0x{board:x}", umd=umd)
 
@@ -171,6 +245,10 @@ class TelemetrySampler:
             asic_temp_c_max=max(column("asic_temp_c")),
             arb_max_mhz_min=limiting["arb_max_mhz"],
             arb_max_index=limiting["arb_max_index"],
+            input_w_mean=sum(column("input_w")) / len(window),
+            input_w_max=max(column("input_w")),
+            # Cumulative firmware counter: NOP-throttling episodes started during the window.
+            nop_starts=window[-1]["nop_starts"] - window[0]["nop_starts"],
         )
 
     def stop(self):

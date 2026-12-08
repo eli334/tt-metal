@@ -93,27 +93,94 @@ the card. `GEMM_TELEMETRY=0` disables it; otherwise a telemetry failure stops th
 
 | Column | Tag | Meaning |
 |---|---|---|
-| `tdp_w` | `TDP` | Power in whole watts; its limit is `TDP_LIMIT_MAX` (150 W here), separate from the 300 W `BOARD_POWER_LIMIT` |
-| `tdc_a` | `TDC` | Current in whole amps; limit `TDC_LIMIT_MAX` (200 A) |
+| `tdp_w` | `TDP` | Core-rail (VCORE) power in whole watts; equals `tdc_a` x `vcore_mv` |
+| `tdc_a` | `TDC` | Core-rail current in whole amps |
 | `aiclk_mhz` | `AICLK` | Tensix clock |
 | `vcore_mv` | `VCORE` | Core voltage |
 | `asic_temp_c` | `ASIC_TEMPERATURE` | 16.16 fixed point |
-| `arb_max_mhz`, `arb_max_index` | `AICLK_ARB_MAX` | The clock cap and the index of the firmware arbiter setting it (low and high 16 bits) |
+| `arb_max_mhz`, `arb_max_index` | `AICLK_ARB_MAX` | The clock cap and the max arbiter setting it (low and high 16 bits) |
+| `input_w` | `INPUT_POWER` (54) | Board input power in whole watts, as the firmware's power throttler sees it |
+| `ppm_reason`, `ppm_arbiter` | `AICLK_PPM_INFO` (69) | Why the firmware chose its clock target (high and low 16 bits) |
+| `nop_starts`, `nop_on_ms` | `NOP_START_COUNT`, `NOP_ON_DURATION` (76, 77) | Kernel NOP throttling, which slows cores without changing AICLK |
 
-Arbiter names are not defined in tt-metal or UMD, so the index is recorded raw. At
-idle the p150 reports arbiter 8 at 1350 MHz; a different index under load identifies
-a different limiter.
+Tags 54 and above 68 are missing from tt_umd's enum, so `telemetry.py` reads them by
+the firmware's tag number (from `tools/scaleout/kmd_triage/kmd_triage.cpp`) after
+checking that tt_umd numbers the shared tags the same way.
+
+### What throttles the clock
+
+The clock limit is decided by the card's ARC firmware,
+[tt-zephyr-platforms](https://github.com/tenstorrent/tt-zephyr-platforms):
+`lib/tenstorrent/bh_arc/throttler.c`, `aiclk_ppm.c` and `dvfs.c`. Those files are
+unchanged between v19.15.0, the bundle on the p150s tested, and main as of
+2026-11-21.
+
+- Each max arbiter caps AICLK, and the lowest enabled cap wins. Indices follow
+  `enum aiclk_arb_max`: 0 fmax, 1 tdp, 2 fast_tdc, 3 tdc, 4 thm, 5 board_power,
+  6 voltage, 7 gddr_thm, 8 doppler_slow, 9 doppler_critical, 10 host_fmax.
+- These cards run with Doppler enabled: `ENABLED_MAX_ARB` is `0x1d1`, which is fmax,
+  thm, voltage, gddr_thm and doppler_slow. In that mode `InitThrottlers` disables the
+  TDP, TDC and board-power throttlers. `TDP_LIMIT_MAX` (150 W) and `TDC_LIMIT_MAX`
+  (200 A) are still reported, but nothing enforces them.
+- doppler_slow runs every 1 ms in the DVFS loop. It averages the last 1000 readings
+  of board input power, so it acts on a 1 s moving average. Input power
+  (`GetInputPower`, also reported as `INPUT_POWER`) is the board controller's INA228
+  reading plus a fixed `additional_board_power`, which is 20 W in the shipped P150A/B
+  firmware tables. The limit is the cable power limit, capped by the board limit,
+  reported as `BOARD_POWER_LIMIT` (300 W here).
+- Its controller moves the cap by `500 x (0.0025 e + 0.3 de)` MHz per update, where
+  `e = (limit - average) / limit`. The derivative term acts as a proportional term
+  on the cap, and the small `p_gain` as a slow integral.
+- If the cap reaches Fmin and input power is still over the limit, it starts kernel
+  NOPs. Input power over 2x the limit for 10 samples, or 2.5x for 2, engages
+  doppler_critical.
+- The reported index is the last enabled arbiter tied at the lowest cap. At idle,
+  with all caps at fmax, that is 8 regardless, so the index names the limiter only
+  while the cap is below fmax.
+- `AICLK_PPM_INFO` names the limiter without that ambiguity (`CalculateTargAiclk`).
+  Reason 1 with arbiter 8 means the target was cut by doppler_slow. Reason 0 with
+  arbiter 1 means the busy min arbiter set it. That arbiter asks for fmax while the
+  host has marked the device busy, and fmin otherwise.
+
+Board input power reads about 160-172 W at idle on these cards, against 41-53 W of
+core power. In the 2026-11-30 run only S=32768 throttled: its single matmuls last
+seconds, enough for the 1 s average to reach 300 W. Smaller cases run in bursts with
+idle gaps, so the average stays under the limit even when core power briefly reads
+270 W.
+
+The 2026-12-08 rerun of S=32768 (run `2026-12-08_11-04-04-853639_EST`, kept locally
+since `results/` is not committed) logged the firmware's reason. It matches the 2026-11-30 run within 3% per case.
+
+- In all 1,949 firmware updates with the cap below fmax, `AICLK_PPM_INFO` reports
+  reason 1 and arbiter 8, doppler_slow. No other limiter appears, doppler_critical
+  never shows up, and no NOPs start.
+- At fmax the aligned shapes draw 350-470 W at the input as their first matmul
+  starts. Aligned BF16 draws about 460 W, with 330 A and 250 W on the core rail. The
+  cap falls within about a second.
+- In throttled steady state the 1 s input average, computed from the 10 ms samples,
+  is 299 W (median per case; range 285-307 W). Core current is 169-213 A and core
+  power 121-145 W, depending on shape. All 11 aligned BF16 shapes hold 204-213 A, above
+  `TDC_LIMIT_MAX`, at 930-960 MHz.
+- The rest of the board draws about 165 W under load and 119 W at idle, so the
+  limit is reached with about 135 W on the core rail.
+
+The sampler thread stalls for 0.3-3 s around each precheck, which is where load
+starts, so `telemetry.csv` misses about the first second of each case's load. Batches
+have no gaps over 0.1 s.
 
 Outputs:
 
 - `telemetry.csv`: every sample with its `perf_counter` time, case number, and
   phase (`prepare`, `precheck`, `warmup`, `batch`, `between_batches`, `postcheck`,
   `idle`) and batch.
-- `telemetry_limits.csv`: limits read once per run, including `UPDATE_TELEM_SPEED`
-  (100, apparently the firmware's update period in ms).
+- `telemetry_limits.csv`: limits and configuration read once per run: power,
+  current, clock and thermal limits, `UPDATE_TELEM_SPEED` (100, apparently the
+  firmware's update period in ms), enabled arbiters by name, firmware bundle
+  version and kernel-throttler settings.
 - `samples.csv`: each batch row summarizes the samples inside its host-timed
-  window: count, mean and max power and current, mean and min clock, mean voltage,
-  max temperature, and the lowest arbiter cap with its index.
+  window: count, mean and max core power and current, mean and min clock, mean
+  voltage, max temperature, the lowest arbiter cap with its index, mean and max
+  board input power, and NOP throttling episodes started.
 
 The firmware updates about every 100 ms, so batches shorter than that (S <= 2048)
 can hold no samples, or values from before the batch. Use the case-level samples in
