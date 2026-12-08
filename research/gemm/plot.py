@@ -271,7 +271,7 @@ def plot_all_scales(data, path, config, comparison, maximum=None):
         heading = "GEMM throughput by matrix shape"
     else:
         heading = "GEMM throughput by core grid"
-    fig.suptitle(f"{heading}\n{config}" if config else heading, fontsize=16, fontweight="bold", y=0.998)
+    fig.suptitle(f"{heading} · {config}" if config else heading, fontsize=16, fontweight="bold", y=0.998)
     fig.legend(
         list(legend.values()), list(legend), loc="upper center", bbox_to_anchor=(0.5, 0.983), ncol=3, frameon=False
     )
