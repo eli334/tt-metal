@@ -36,11 +36,11 @@ if [[ "$GEMM_TRACY" == "1" ]]; then
     # the capture, so keeping device zones out of the .tracy file loses no measurements.
     python -m tracy -r -p --check-exit-code --dump-device-data-mid-run --disable-device-data-push-to-tracy \
         -o "$TT_METAL_PROFILER_DIR" \
-        -m pytest research/gemm/test_gemm.py::test_matmul_sweep -xvs --timeout="$timeout_seconds" "$@"
+        -m pytest research/gemm/gemm_bench.py::test_matmul_sweep -xvs --timeout="$timeout_seconds" "$@"
     python research/gemm/plot.py "$GEMM_RUN_DIR/samples.csv" --require-device --update-csv
 else
     # Host-only runs keep the same sweep and plots without device profiling.
     unset TT_METAL_DEVICE_PROFILER TTNN_OP_PROFILER
-    python -m pytest research/gemm/test_gemm.py::test_matmul_sweep -xvs --timeout="$timeout_seconds" "$@"
+    python -m pytest research/gemm/gemm_bench.py::test_matmul_sweep -xvs --timeout="$timeout_seconds" "$@"
     python research/gemm/plot.py "$GEMM_RUN_DIR/samples.csv" --update-csv
 fi

@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from research.gemm import test_gemm as bench
+from research.gemm import gemm_bench as bench
 from research.gemm.shapes import WORK_SCALES, cohort_shapes, fixed_flop_shapes
 
 

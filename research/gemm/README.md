@@ -20,7 +20,7 @@ GEMM_TRACY=0 bash research/gemm/run_bench.sh --device-id 0
 Every run uses ordinary GEMM execution. TTNN command trace capture/replay is
 omitted. `GEMM_TRACY` controls profiling, not command replay.
 
-Edit `WORK_SCALES` and `CORE_GRIDS` near the top of `test_gemm.py` to change the
+Edit `WORK_SCALES` and `CORE_GRIDS` near the top of `gemm_bench.py` to change the
 sweep. One invocation runs every selected cohort from `shapes.py`, fixed-FLOP
 shapes then their grid-aligned twins, for every pair in `PRECISION_CONFIGS`. Memory placement and iteration counts
 are defined in the benchmark too. Shapes stay fixed when the grid changes. `None` allows the
@@ -156,7 +156,7 @@ These estimates exclude runtime reservations, allocation padding, temporary
 buffers, and host reference storage. The four cards' memory is not pooled by
 this single-device benchmark.
 
-`BLOCKING_POLICY` in `test_gemm.py` selects how blocks are chosen. The default,
+`BLOCKING_POLICY` in `gemm_bench.py` selects how blocks are chosen. The default,
 `oob`, calls `ttnn.matmul` with no program config, matching what users get by
 default; TTNN chooses the implementation, partition and blocks per shape. This
 is the policy for studying shape effects. With `CORE_GRIDS=[None]`, no
@@ -270,7 +270,7 @@ results/<run-id>/
       ops_perf_results_<timestamp>.csv
 ```
 
-`test_gemm.py` writes and flushes the host measurement after every batch. After a
+`gemm_bench.py` writes and flushes the host measurement after every batch. After a
 successful run, `plot.py` matches each host row to the measured operations between
 its start/end signposts in Tracy's standard report. It verifies the operation and
 sample counts, unique execution IDs, participating cores, and matching case/batch
