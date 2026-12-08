@@ -21,7 +21,8 @@ Every run uses ordinary GEMM execution. TTNN command trace capture/replay is
 omitted. `GEMM_TRACY` controls profiling, not command replay.
 
 Edit `WORK_SCALES` and `CORE_GRIDS` near the top of `gemm_bench.py` to change the
-sweep. One invocation runs every selected cohort from `shapes.py`, fixed-FLOP
+sweep, or set `GEMM_SCALES` to run only some scales without editing, e.g.
+`GEMM_SCALES=32768 bash research/gemm/run_bench.sh --device-id 1`. One invocation runs every selected cohort from `shapes.py`, fixed-FLOP
 shapes then their grid-aligned twins, for every pair in `PRECISION_CONFIGS`. Memory placement and iteration counts
 are defined in the benchmark too. Shapes stay fixed when the grid changes. `None` allows the
 available compute grid; small shapes may use fewer cores. Profiling does not

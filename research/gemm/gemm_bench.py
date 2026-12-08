@@ -25,7 +25,8 @@ from research.gemm.telemetry import TelemetrySampler, open_reader
 
 # --- Experiment settings ---
 # Dimensions are elements; grid is (columns, rows).
-WORK_SCALES = DEFAULT_WORK_SCALES  # Sweep every fixed-FLOP cohort in one invocation.
+# Sweep every fixed-FLOP cohort in one invocation; GEMM_SCALES=32768 (comma-separated) selects some.
+WORK_SCALES = tuple(int(scale) for scale in os.getenv("GEMM_SCALES", "").split(",") if scale) or DEFAULT_WORK_SCALES
 CORE_GRIDS = [None]  # Allow the full available grid; small shapes may use fewer cores.
 SEED = 0
 
