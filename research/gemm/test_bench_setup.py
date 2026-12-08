@@ -440,12 +440,13 @@ def test_plot_places_each_comparison_in_its_own_image(monkeypatch, tmp_path, com
 
     def inspect(fig, path, **kwargs):
         axes = [ax for ax in fig.axes if ax.get_visible()]
-        assert len(axes) == 9
+        assert len(axes) == len(WORK_SCALES)
         for scale in WORK_SCALES:
-            assert sum(f"S={scale} ·" in ax.get_title() for ax in axes) == 1
+            assert sum(f"S = {scale} ·" in ax.get_title() for ax in axes) == 1
         assert all(len(ax.lines) == 3 for ax in axes)
         assert all(len(ax.lines[0].get_xdata()) == (13 if comparison == "shape" else 1) for ax in axes)
-        assert all(("Shape comparison" in ax.get_title()) == (comparison == "shape") for ax in axes)
+        # Grid panels name the one shape they plot; shape panels plot all of them.
+        assert all(("M × K × N =" in ax.get_title()) == (comparison == "grid") for ax in axes)
         assert len({ax.get_ylim() for ax in axes}) == 1
         assert axes[0].get_ylim()[1] == pytest.approx(330)
         for ax in axes:
